@@ -1,0 +1,12 @@
+{
+  "searches": [{
+    "term": "Python Backend Developer",
+    "location": "India",
+    "filters": { "easyApply": true, "jobType": ["F"], "datePosted": "r86400", "sortBy": "R" },
+    "maxPages": 2,
+    "maxJobs": 25
+  }],
+  "configuredExperienceYears": 3,
+  "delayMs": 1500,
+  "api": { "enabled": false, "url": "", "method": "POST", "token": "", "headerName": "Authorization" }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "linkedin-job-collector-extension",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/"
+  },
+  "devDependencies": {
+    "jsdom": "24.1.3"
+  }
+}
