@@ -7,7 +7,8 @@ const text = (root, selectors) => {
   }
   return "";
 };
-const jobIdFrom = value => String(value || "").match(/(?:currentJobId=|jobs\/view\/|jobPosting:)(\d+)/)?.[1] || "";
+// The search-results layout keeps a card's job ID only in componentkey="job-card-component-ref-<id>".
+const jobIdFrom = value => String(value || "").match(/(?:currentJobId=|jobs\/view\/|jobPosting:|job-card-component-ref-)(\d+)/)?.[1] || "";
 const postedAgeHours = value => {
   const s = String(value || "").toLowerCase();
   if (/just now|minute/.test(s)) return (Number(s.match(/\d+/)?.[0] || 0) || 1) / 60;
@@ -19,9 +20,102 @@ const postedAgeHours = value => {
 };
 // buildSearchUrl comes from shared.js (loaded before this file in manifest.json)
 
+const LEGACY_CARD_SELECTORS = ["li[data-occludable-job-id]", "[data-job-id]", ".jobs-search-results__list-item", ".scaffold-layout__list-item"];
+// Elements that can carry a job ID in LinkedIn's markup, old or new.
+const JOB_ID_CARRIERS = "a[href*='/jobs/view/'], a[href*='currentJobId='], [data-occludable-job-id], [data-job-id], " +
+  "[data-entity-urn*='jobPosting:'], [componentkey*='jobPosting'], [data-urn*='jobPosting:'], [componentkey^='job-card-component-ref-']";
+
+// The job ID an element names in one of its own attributes.
+function ownJobId(element) {
+  if (element.dataset?.occludableJobId) return String(element.dataset.occludableJobId);
+  if (element.dataset?.jobId) return String(element.dataset.jobId);
+  for (const name of ["href", "data-entity-urn", "componentkey", "data-urn"]) {
+    const id = jobIdFrom(element.getAttribute?.(name));
+    if (id) return id;
+  }
+  return "";
+}
+
+function cardJobId(card) {
+  if (!card) return "";
+  const own = ownJobId(card);
+  if (own) return own;
+  for (const element of card.querySelectorAll(JOB_ID_CARRIERS)) {
+    const id = ownJobId(element);
+    if (id) return id;
+  }
+  return "";
+}
+
+function legacyCards() {
+  return [...new Set(LEGACY_CARD_SELECTORS.flatMap(s => [...document.querySelectorAll(s)]))];
+}
+
+// The newer /jobs/search-results/ layout has no stable class names. Each card is found from the job
+// ID it links to: the widest element holding that one job only. The result list is the parent
+// holding the most such cards, which leaves out the detail pane and its few "similar jobs".
+// Any attribute naming a job: covers markup that keeps the ID in an attribute this file does not know.
+function anyAttributeJobId(element) {
+  for (const attribute of element.attributes || []) {
+    const id = jobIdFrom(attribute.value);
+    if (id) return id;
+  }
+  return "";
+}
+
+function jobIdElements(elements, read) {
+  const ids = new Map();
+  for (const element of elements) {
+    if (element.closest(`${DETAIL_SELECTOR}, ${APPLY_CONTAINER_SELECTOR}`)) continue;
+    const id = read(element);
+    if (id) ids.set(element, id);
+  }
+  return ids;
+}
+
+function cardsByJobId() {
+  let ids = jobIdElements(document.querySelectorAll(JOB_ID_CARRIERS), ownJobId);
+  if (new Set(ids.values()).size < 2) ids = jobIdElements(document.body?.querySelectorAll("*") || [], anyAttributeJobId);
+  const idsIn = root => new Set([...ids].filter(([element]) => root.contains(element)).map(([, id]) => id));
+  const lists = new Map();
+  for (const [element, id] of ids) {
+    let card = element;
+    while (card.parentElement && card.parentElement !== document.body) {
+      const inside = idsIn(card.parentElement);
+      if (inside.size > 1 || !inside.has(id)) break;
+      card = card.parentElement;
+    }
+    const parent = card.parentElement;
+    if (!parent) continue;
+    if (!lists.has(parent)) lists.set(parent, new Set());
+    lists.get(parent).add(card);
+  }
+  const best = [...lists.values()].sort((a, b) => b.size - a.size)[0];
+  return best && best.size > 1 ? [...best] : [];
+}
+
 function findCards() {
-  const selectors = ["li[data-occludable-job-id]", "[data-job-id]", ".jobs-search-results__list-item", ".scaffold-layout__list-item"];
-  return [...new Set(selectors.flatMap(s => [...document.querySelectorAll(s)]))];
+  const legacy = legacyCards().filter(card => cardJobId(card));
+  return legacy.length ? legacy : cardsByJobId();
+}
+
+// Where a click opens the card's job: its link, or else its title, whose click reaches the card's
+// handler. Never a button inside the card, which can be "Dismiss".
+function cardClickTarget(card) {
+  return card.querySelector("a[href*='/jobs/view/'], a[href*='currentJobId']") ||
+    (card.matches?.("[role='button'], [role='link']") ? card : null) ||
+    card.querySelector("[role='link'], [role='button']:not(button), strong, h3, p") || card;
+}
+
+// The element that scrolls the result list, so LinkedIn loads the rest of the page's jobs.
+function resultsScrollPane() {
+  const known = document.querySelector(".jobs-search-results-list") || document.querySelector(".scaffold-layout__list");
+  if (known) return known;
+  for (let element = findCards()[0]?.parentElement; element && element !== document.body; element = element.parentElement) {
+    const overflow = window.getComputedStyle(element).overflowY;
+    if (/(auto|scroll)/.test(overflow) && element.scrollHeight > element.clientHeight) return element;
+  }
+  return document.scrollingElement || document.documentElement;
 }
 
 async function waitForCards(timeout = 15000) {
@@ -35,9 +129,9 @@ async function waitForCards(timeout = 15000) {
 }
 
 async function loadAllCards(maxJobs) {
-  const pane = document.querySelector(".jobs-search-results-list") || document.querySelector(".scaffold-layout__list") || document.scrollingElement;
   let last = 0;
   for (let stable = 0; stable < 4 && !stopRequested; ) {
+    const pane = resultsScrollPane();
     pane.scrollTop = pane.scrollHeight;
     window.scrollTo(0, document.body.scrollHeight);
     await sleep(700);
@@ -81,9 +175,11 @@ function appliedInDetail(detail) {
 function externalApplyOnly(detail) {
   const top = detailTop(detail);
   if (!top) return false;
-  const names = [...top.querySelectorAll("button, a[href], [role='button']")].filter(visible)
-    .map(button => `${buttonText(button)} ${compact(button.getAttribute("aria-label"))}`.trim());
-  return names.some(name => /^apply\b/i.test(name)) && !names.some(name => /^easy apply\b/i.test(name));
+  const buttons = [...top.querySelectorAll("button, a[href], [role='button']")].filter(visible);
+  const names = buttons.map(button => `${buttonText(button)} ${compact(button.getAttribute("aria-label"))}`.trim());
+  // A link into LinkedIn's own apply flow is Easy Apply, whatever it reads.
+  const linkedInApplyFlow = buttons.some(button => /\/jobs\/view\/\d+\/apply\b|[?&]openSDUIApplyFlow=/i.test(button.getAttribute("href") || ""));
+  return names.some(name => /^apply\b/i.test(name)) && !linkedInApplyFlow && !names.some(name => /^easy apply\b/i.test(name));
 }
 
 const DETAIL_SELECTOR = ".jobs-search__job-details--container, .jobs-details";
@@ -91,9 +187,35 @@ const DETAIL_TITLE_SELECTORS = ["h1", ".job-details-jobs-unified-top-card__job-t
 
 // A slow or missed click leaves the previous job in the detail pane; reading it then gives this
 // job another job's title and description.
+const NEW_LAYOUT_CARD_SELECTOR = "[componentkey^='job-card-component-ref-']";
+
+// The open job's pane. The search-results layout has no pane class: it is the smallest section
+// around the "About the job" heading that also holds the job's apply button, and no job card.
+function detailPane() {
+  const legacy = document.querySelector(DETAIL_SELECTOR);
+  if (legacy) return legacy;
+  const heading = [...document.querySelectorAll("h1, h2, h3")]
+    .find(element => /^about the job$/i.test(compact(element.innerText || element.textContent)));
+  for (let element = heading?.parentElement; element && element !== document.body; element = element.parentElement) {
+    if (element.querySelector(NEW_LAYOUT_CARD_SELECTOR)) break;
+    const hasApply = [...element.querySelectorAll("button, a[href], [role='button']")]
+      .some(button => /^(?:easy )?apply\b/i.test(`${buttonText(button)} ${compact(button.getAttribute("aria-label"))}`.trim()));
+    if (hasApply) return element;
+  }
+  return null;
+}
+
+// A card's own lines in the search-results layout: title, company, location. A line can hold a
+// screen-reader copy ("Selected, <title>") next to the visible one, marked aria-hidden.
+function cardLines(card) {
+  return [...(card?.querySelectorAll("p") || [])]
+    .map(p => p.querySelector(":scope > span[aria-hidden='true']") || p)
+    .map(line => compact(line.innerText || line.textContent)).filter(line => line && line !== "·");
+}
+
 function detailShowsJob(id, card) {
   if (jobIdFrom(location.href) === id) return true;
-  const detail = document.querySelector(DETAIL_SELECTOR);
+  const detail = detailPane();
   if (!detail) return false;
   if (detail.querySelector(`a[href*='/jobs/view/${id}']`)) return true;
   const cardTitle = compact(text(card, [".job-card-list__title", "strong"])).toLowerCase();
@@ -110,22 +232,36 @@ async function waitForDetail(id, card, timeout) {
   return true;
 }
 
+// The newer layout has no description class: read the section under the "About the job" heading.
+function aboutTheJobText(root) {
+  const heading = [...root.querySelectorAll("h1, h2, h3, h4, strong")]
+    .find(element => /^about the job$/i.test(compact(element.innerText || element.textContent)));
+  for (let element = heading?.parentElement; element && element !== root; element = element.parentElement) {
+    const body = compact(element.innerText || element.textContent).replace(/^about the job\s*/i, "");
+    if (body.length > 80) return body;
+  }
+  return "";
+}
+
 async function collectCard(card, search, page, configuredExperienceYears, delayMs) {
-  const anchor = card.querySelector("a[href*='/jobs/view/'], a[href*='currentJobId']");
-  const id = card.dataset.occludableJobId || card.dataset.jobId || jobIdFrom(anchor?.href);
+  const id = cardJobId(card);
   if (!id) throw new Error("Job ID not found");
   card.scrollIntoView({ block: "center" });
-  (anchor || card).click();
+  cardClickTarget(card).click();
   await sleep(delayMs);
   if (!await waitForDetail(id, card, 5000)) throw new Error("The job's details did not open.");
-  const detail = document.querySelector(".jobs-search__job-details--container") || document.querySelector(".jobs-details") || document;
+  const detail = detailPane() || document;
   if (appliedInDetail(detail) || externalApplyOnly(detail)) return null;
-  const title = text(detail, DETAIL_TITLE_SELECTORS) || text(card, [".job-card-list__title", "strong"]);
-  const company = text(detail, [".job-details-jobs-unified-top-card__company-name", ".jobs-unified-top-card__company-name"]) || text(card, [".artdeco-entity-lockup__subtitle"]);
+  const lines = cardLines(card);
+  const title = text(detail, DETAIL_TITLE_SELECTORS) || text(card, [".job-card-list__title", "strong"]) || lines[0] || "";
+  const company = text(detail, [".job-details-jobs-unified-top-card__company-name", ".jobs-unified-top-card__company-name"]) ||
+    text(card, [".artdeco-entity-lockup__subtitle"]) || lines[1] || "";
   const header = text(detail, [".job-details-jobs-unified-top-card__container--two-pane", ".jobs-unified-top-card"]);
-  const jobLocation = text(detail, [".job-details-jobs-unified-top-card__primary-description-container", ".jobs-unified-top-card__bullet"]);
+  const jobLocation = text(detail, [".job-details-jobs-unified-top-card__primary-description-container", ".jobs-unified-top-card__bullet"]) ||
+    (lines.length > 3 ? lines[2] : "");
   const posted = [...detail.querySelectorAll("span, time")].map(e => e.innerText?.trim()).find(t => /(?:minute|hour|day|week|month)s? ago|just now/i.test(t || "")) || "";
-  const description = text(detail, ["#job-details", ".jobs-description__content", ".jobs-box__html-content"]);
+  const description = text(detail, ["#job-details", ".jobs-description__content", ".jobs-box__html-content", "[data-testid='expandable-text-box']"]) ||
+    aboutTheJobText(detail);
   const criteria = text(detail, [".job-details-jobs-unified-top-card__job-insight", ".jobs-unified-top-card__job-insight"]);
   const hiringTeam = text(detail, [".hirer-card__hirer-information", ".jobs-poster"]);
   const aboutCompany = text(detail, [".jobs-company__box", ".jobs-company"]);
@@ -140,6 +276,49 @@ async function collectCard(card, search, page, configuredExperienceYears, delayM
     collection_status: description ? "collected" : "partial",
     match: { job_id: id, score: null, status: "needs_review", reason: description ? "Not scored yet." : "Description unavailable." }
   };
+}
+
+// What the page held when no card was found, shown in the error so the layout can be supported.
+function pageDiagnostics() {
+  try {
+    return readPageDiagnostics();
+  } catch (error) {
+    return `diagnostics unavailable: ${error.message}`;
+  }
+}
+
+function readPageDiagnostics() {
+  const count = selector => {
+    try {
+      return document.querySelectorAll(selector).length;
+    } catch {
+      return 0;
+    }
+  };
+  const ids = new Set();
+  for (const element of document.body?.querySelectorAll("*") || []) {
+    const id = anyAttributeJobId(element);
+    if (id) ids.add(id);
+  }
+  const sample = document.querySelector("[componentkey], [data-view-name]");
+  let version = "?";
+  try {
+    version = chrome.runtime.getManifest().version;
+  } catch { /* not available */ }
+  return [
+    `v${version}`,
+    `path ${location.pathname || new URL(location.href).pathname}`,
+    `job links ${count("a[href*='/jobs/view/'], a[href*='currentJobId=']")}`,
+    `job IDs ${ids.size}`,
+    `legacy cards ${legacyCards().length}`,
+    `li ${count("li")}`,
+    `iframes ${count("iframe")}`,
+    `componentkey ${count("[componentkey]")}`,
+    `data-view-name ${count("[data-view-name]")}`,
+    `sample ${sample ? `${sample.tagName.toLowerCase()} ${(sample.getAttribute("data-view-name") || sample.getAttribute("componentkey") || "").slice(0, 60)}` : "none"}`,
+    `signed out ${Boolean(document.querySelector("form[action*='login'], a[href*='/login']")) && !count("nav")}`,
+    `text "${compact(document.body?.innerText).slice(0, 120)}"`
+  ].join("; ");
 }
 
 async function collect(config) {
@@ -181,8 +360,7 @@ async function collect(config) {
       for (const card of cards) {
         if (stopRequested) break;
         if (seen.size >= totalLimit) break searches;
-        const anchor = card.querySelector("a[href*='/jobs/view/'], a[href*='currentJobId']");
-        const cardId = String(card.dataset.occludableJobId || card.dataset.jobId || jobIdFrom(anchor?.href));
+        const cardId = cardJobId(card);
         if (cardId && seen.has(cardId)) continue;
         // Already-applied jobs are skipped without using the job limit.
         if (alreadyApplied(card)) {
@@ -208,10 +386,10 @@ async function collect(config) {
         }
         catch (error) {
           console.error("[JobCollector] error collecting a card:", error);
-          const id = card.dataset.occludableJobId || card.dataset.jobId || jobIdFrom(card.innerHTML);
+          const id = cardJobId(card) || jobIdFrom(card.innerHTML);
           if (id && !seen.has(String(id))) {
             seen.add(String(id));
-            all.push({ job_id: id, title: text(card, [".job-card-list__title", "strong"]), company: text(card, [".artdeco-entity-lockup__subtitle"]), location: "", url: `https://www.linkedin.com/jobs/view/${id}`, search_term: search.term, page, posted_text: "", posted_age_hours: null, search_url: location.href, review_decision: "pending", filter_reasons: [], about_the_job: "", collection_error: error.message, configured_experience_years: config.configuredExperienceYears, collection_status: "error", match: { job_id: id, score: null, status: "needs_review", reason: "Description unavailable." } });
+            all.push({ job_id: id, title: text(card, [".job-card-list__title", "strong"]) || cardLines(card)[0] || "", company: text(card, [".artdeco-entity-lockup__subtitle"]) || cardLines(card)[1] || "", location: "", url: `https://www.linkedin.com/jobs/view/${id}`, search_term: search.term, page, posted_text: "", posted_age_hours: null, search_url: location.href, review_decision: "pending", filter_reasons: [], about_the_job: "", collection_error: error.message, configured_experience_years: config.configuredExperienceYears, collection_status: "error", match: { job_id: id, score: null, status: "needs_review", reason: "Description unavailable." } });
           }
         }
         await chrome.runtime.sendMessage({ type: "JOBS_UPDATED", jobs: all, runState: { status: "running", collected: all.length, searchTerm: search.term, page } });
@@ -221,7 +399,10 @@ async function collect(config) {
   console.log("[JobCollector] collection finished, total collected:", all.length);
   // Nothing readable in the whole run: say so, or the dashboard just looks empty.
   if (!cardsFound && !seen.size && !stopRequested) {
-    return { ok: false, error: "No jobs could be read from LinkedIn for this search. If that tab lists jobs, this extension version can't read its layout yet; otherwise widen your filters." };
+    const diagnostics = pageDiagnostics();
+    console.log("[JobCollector] No job cards found. Page details:", diagnostics);
+    return { ok: false, error: "No jobs could be read from LinkedIn for this search. If that tab lists jobs, this extension version can't read its layout yet; otherwise widen your filters." +
+      ` [Details: ${diagnostics}]` };
   }
   await chrome.runtime.sendMessage({ type: "JOBS_UPDATED", jobs: all, runState: { status: stopRequested ? "stopped" : "completed", collected: all.length, completedAt: new Date().toISOString() } });
   return { ok: true, count: all.length, limitReached: seen.size >= totalLimit };
@@ -1542,9 +1723,20 @@ function findEasyApplyButton() {
   throw new Error("No enabled LinkedIn Easy Apply button on this job (external Apply/filter buttons are excluded).");
 }
 
+// LinkedIn's Easy Apply link loads /jobs/view/<id>/apply/?openSDUIApplyFlow=true, which opens the
+// dialog by itself once the page renders. Clicking Easy Apply there again would reload the page.
+function onApplyFlowPage() {
+  return /\/jobs\/view\/\d+\/apply\b|[?&]openSDUIApplyFlow=/i.test(String(location.href || ""));
+}
+
 async function openEasyApplyForm() {
   const existing = findApplyModal();
   if (existing) return existing;
+  if (onApplyFlowPage()) {
+    if (activeApplication) activeApplication.openingAttempted = true;
+    const opened = await waitForApplyModal(15000);
+    if (opened) return opened;
+  }
   // LinkedIn re-renders the CTA during hydration. Never retry a detached DOM node.
   let lastButton = "none";
   for (let attempt = 0; attempt < 3; attempt++) {

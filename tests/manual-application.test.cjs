@@ -142,3 +142,57 @@ test('rejects invalid apply limits instead of silently attempting every job', ()
   }
   assert.equal(run('applicationLimit()'), 5);
 });
+
+test('resumes the application when LinkedIn reloads the page on Easy Apply', async () => {
+  const { state, run } = harness();
+  state.applicationState = { status: 'filling', job: { job_id: '1' } };
+  state.applicationAnswers = { notice: '30 days' };
+  run(`
+    var sent = [];
+    chrome.tabs.sendMessage = async (id, message) => {
+      if (message.type === 'APPLICATION_PAGE_READY') return { jobId: '1', readyState: 'complete' };
+      sent.push(message);
+      if (sent.length === 1) {
+        notifyContentReady(42);
+        throw new Error('The message channel closed before a response was received.');
+      }
+      return { ok: true, status: 'submitted' };
+    };
+  `);
+  assert.equal((await run("sendApplyWithRetry(42, { type: 'APPLY_JOB', job: { job_id: '1' }, answers: {} }, 1)")).status, 'submitted');
+  assert.equal(run("sent.map(message => message.type).join(',')"), 'APPLY_JOB,RESUME_APPLY');
+  assert.equal(run('sent[1].answers.notice'), '30 days');
+});
+
+test('never resends an application once Submit was clicked, even if the page reloads', async () => {
+  const { state, run } = harness();
+  state.applicationState = { status: 'submitting', job: { job_id: '1' } };
+  run(`
+    var commands = 0;
+    chrome.tabs.get = async () => ({ status: 'loading', url: 'https://www.linkedin.com/jobs/view/1/' });
+    chrome.tabs.sendMessage = async (id, message) => {
+      if (message.type === 'APPLICATION_PAGE_READY') return { jobId: '1', readyState: 'complete' };
+      commands++;
+      notifyContentReady(42);
+      throw new Error('Message port closed');
+    };
+  `);
+  await assert.rejects(run("sendApplyWithRetry(42, { type: 'APPLY_JOB', job: { job_id: '1' } }, 1)"), /Message port closed/);
+  assert.equal(run('commands'), 1);
+});
+
+test('stops resuming after repeated page reloads', async () => {
+  const { state, run } = harness();
+  state.applicationState = { status: 'filling', job: { job_id: '1' } };
+  run(`
+    var commands = 0;
+    chrome.tabs.sendMessage = async (id, message) => {
+      if (message.type === 'APPLICATION_PAGE_READY') return { jobId: '1', readyState: 'complete' };
+      commands++;
+      notifyContentReady(42);
+      throw new Error('Message port closed');
+    };
+  `);
+  await assert.rejects(run("sendApplyWithRetry(42, { type: 'APPLY_JOB', job: { job_id: '1' } }, 1)"), /Message port closed/);
+  assert.equal(run('commands'), 3);
+});

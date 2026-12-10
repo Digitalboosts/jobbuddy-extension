@@ -61,8 +61,11 @@ let collectionStopped = false;
 // stay "loading" indefinitely due to long-lived connections). Instead, content.js explicitly
 // pings us with CONTENT_READY the moment it's injected — that's what we wait on here.
 const contentReadyWaiters = new Map(); // tabId -> resolve fn
+// How many times content.js announced itself per tab: a rise means the page was (re)loaded.
+const contentReadyCounts = new Map(); // tabId -> count
 
 function notifyContentReady(tabId) {
+  contentReadyCounts.set(tabId, (contentReadyCounts.get(tabId) || 0) + 1);
   const waiter = contentReadyWaiters.get(tabId);
   if (waiter) waiter();
 }
@@ -268,7 +271,49 @@ async function pageInsteadOfJob(tabId, jobId) {
   return tab.url;
 }
 
+// LinkedIn's Easy Apply button is now a link to /jobs/view/<id>/apply/, and clicking it can load
+// a new page. That ends the content script mid-application and closes the message channel. The
+// application is then resumed on the new page, where the Easy Apply dialog is already open.
+// It is never resumed once the bot reached Submit, so an application is not sent twice.
+const MAX_APPLY_PAGE_RELOADS = 2;
+
+async function applicationPageReloaded(tabId, generation) {
+  const { applicationState, applicationCancelled } =
+    await chrome.storage.local.get(["applicationState", "applicationCancelled"]);
+  if (applicationCancelled || ["submitting", "submitted", "error"].includes(applicationState?.status)) return false;
+  if ((contentReadyCounts.get(tabId) || 0) > generation) return true;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return tab?.status === "loading";
+  } catch {
+    return false;
+  }
+}
+
 async function sendApplyWithRetry(tabId, payload, retries = 30) {
+  let reloadsLeft = MAX_APPLY_PAGE_RELOADS;
+  for (;;) {
+    if (!await waitForApplicationPage(tabId, payload, retries)) return;
+    const generation = contentReadyCounts.get(tabId) || 0;
+    let result;
+    try {
+      result = await chrome.tabs.sendMessage(tabId, payload);
+    } catch (error) {
+      if (reloadsLeft-- > 0 && await applicationPageReloaded(tabId, generation)) {
+        console.warn("[JobCollector:bg] LinkedIn reloaded the page during the application; resuming it:", error.message);
+        const { applicationAnswers = {} } = await chrome.storage.local.get("applicationAnswers");
+        payload = { ...payload, type: "RESUME_APPLY", answers: { ...(payload.answers || {}), ...applicationAnswers } };
+        continue;
+      }
+      throw error;
+    }
+    if (result?.ok === false) throw new Error(result.error || "LinkedIn application failed.");
+    return result;
+  }
+}
+
+// Waits until the tab shows this job with content.js listening. False when the run was cancelled.
+async function waitForApplicationPage(tabId, payload, retries) {
   // Probe readiness without repeating an application command that may already be running.
   let ready = false;
   let redirects = 0;
@@ -290,10 +335,7 @@ async function sendApplyWithRetry(tabId, payload, retries = 30) {
     if (attempt < retries) await new Promise(resolve => setTimeout(resolve, 1000));
   }
   if (!ready) throw new Error("The requested LinkedIn job page did not become ready. Check your LinkedIn login and the open tab.");
-  if ((await chrome.storage.local.get("applicationCancelled")).applicationCancelled) return;
-  const result = await chrome.tabs.sendMessage(tabId, payload);
-  if (result?.ok === false) throw new Error(result.error || "LinkedIn application failed.");
-  return result;
+  return !(await chrome.storage.local.get("applicationCancelled")).applicationCancelled;
 }
 
 async function openApplicationTab(job) {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JobBuddy",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Collect job search results into structured JSON for JobBuddy.",
   "permissions": ["storage", "tabs", "downloads"],
   "host_permissions": ["https://www.linkedin.com/*", "https://*.linkedin.com/*", "http://localhost/*", "http://20.244.10.52:9090/*", "https://*/*"],
