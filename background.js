@@ -45,7 +45,32 @@ const LinkedInAdapter = {
   },
 };
 
-const PLATFORM_ADAPTERS = { linkedin: LinkedInAdapter };
+// Indeed adapter (Phase 1, in progress). The URL helpers are real; the content-side scraping
+// and apply logic live in content-indeed.js and are not implemented yet. Indeed's signed-in
+// profile lookup differs from LinkedIn, so profileConnect is null until it is built.
+const IndeedAdapter = {
+  id: "indeed",
+  label: "Indeed",
+  // Indeed job ids appear as jk=<id>; build a canonical view URL from one.
+  jobUrl(job = {}) {
+    const id = job.job_id || job.id || "";
+    return String(job.url || (id ? `https://www.indeed.com/viewjob?jk=${id}` : ""));
+  },
+  // Whether a URL is an Indeed page (used to validate an apply tab).
+  isJobUrl(url) {
+    return typeof url === "string" && url.includes("indeed.com");
+  },
+  // Build an Indeed search URL from a search spec (term -> q, location -> l).
+  searchUrl(search = {}) {
+    const u = new URL("https://www.indeed.com/jobs");
+    if (search.term) u.searchParams.set("q", search.term);
+    if (search.location) u.searchParams.set("l", search.location);
+    return u.toString();
+  },
+  profileConnect: null,
+};
+
+const PLATFORM_ADAPTERS = { linkedin: LinkedInAdapter, indeed: IndeedAdapter };
 
 // The adapter for a platform id (defaulting to LinkedIn), or null when none is registered.
 function getAdapter(platform) {

@@ -18,6 +18,10 @@
     "js": ["shared.js", "content.js"],
     "run_at": "document_idle"
   }, {
+    "matches": ["https://*.indeed.com/*"],
+    "js": ["shared.js", "content-indeed.js"],
+    "run_at": "document_idle"
+  }, {
     "matches": ["http://localhost:4028/*", "http://127.0.0.1:4028/*", "https://jobbuddy.pro/*", "https://www.jobbuddy.pro/*"],
     "js": ["announce.js"],
     "run_at": "document_start"
