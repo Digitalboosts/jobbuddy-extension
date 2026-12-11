@@ -1901,20 +1901,35 @@ async function runEasyApplySteps() {
 
 console.log("[JobCollector] content.js injected on", location.href);
 
+// --- Platform content adapter ------------------------------------------------------------
+// The content script's half of a platform adapter: the surface the background worker drives.
+// content.js implements it for LinkedIn; a new platform ships its own content script that
+// exposes the same shape (id, collect, apply, pageJobId). The message listener below
+// dispatches through this adapter, so it carries no LinkedIn specifics of its own.
+const ContentAdapter = {
+  id: "linkedin",
+  // Collect jobs from the current search results page.
+  collect: (config) => collect(config),
+  // Run (or resume) an application on the current job page.
+  apply: (payload) => runEasyApply(payload),
+  // The job id for the current page (used for APPLICATION_PAGE_READY).
+  pageJobId: () => jobIdFrom(location.href),
+};
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message.type === "APPLICATION_PAGE_READY") {
-    respond({ jobId: jobIdFrom(location.href), readyState: document.readyState });
+    respond({ jobId: ContentAdapter.pageJobId(), readyState: document.readyState });
     return;
   }
   if (message.type === "STOP") { stopRequested = true; respond({ ok: true }); return; }
   if (message.type === "COLLECT") {
-    console.log("[JobCollector] received COLLECT message from background");
-    collect(message.config).then(respond).catch(e => { console.error("[JobCollector] collect() threw:", e); respond({ ok: false, error: e.message }); });
+    console.log(`[JobCollector] received COLLECT message from background (${ContentAdapter.id})`);
+    ContentAdapter.collect(message.config).then(respond).catch(e => { console.error("[JobCollector] collect() threw:", e); respond({ ok: false, error: e.message }); });
     return true;
   }
   if (message.type === "APPLY_JOB" || message.type === "RESUME_APPLY") {
     console.log("[JobCollector] received", message.type, "message from background");
-    runEasyApply(message).then(respond).catch(async e => {
+    ContentAdapter.apply(message).then(respond).catch(async e => {
       console.error("[JobCollector] runEasyApply() threw:", e);
       await reportApplicationState({ status: "error", error: e.message });
       respond({ ok: false, error: e.message });
