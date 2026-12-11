@@ -14,6 +14,44 @@ const APPLICATION_IDLE = { status: "idle" };
 // An application in progress; "paused" and "manual" mean the user took over the form.
 const ACTIVE_APPLICATION_STATUSES = ["opening", "filling", "needs_answers", "submitting", "paused", "manual"];
 
+// --- Platform adapters -------------------------------------------------------------------
+// Each adapter encapsulates one job platform's specifics so the shared apply/collect flow
+// stays platform-neutral. LinkedIn is the only platform implemented today; others are
+// registered here as their adapters are built. Keep ids in step with the frontend's
+// JobPlatform type. (linkedInProfileUrl / linkedInSignedOut are declared further below and
+// hoisted, so the LinkedIn adapter can reference them from here.)
+const DEFAULT_PLATFORM = "linkedin";
+
+const LinkedInAdapter = {
+  id: "linkedin",
+  label: "LinkedIn",
+  // The apply/view URL for a collected job.
+  jobUrl(job = {}) {
+    const id = job.job_id || job.id || "";
+    return String(job.url || (id ? `https://www.linkedin.com/jobs/view/${id}` : ""));
+  },
+  // Whether a URL is one of this platform's job pages (used to validate an apply tab).
+  isJobUrl(url) {
+    return typeof url === "string" && url.includes("linkedin.com/jobs");
+  },
+  // How "Connect account" reads the signed-in member's profile for this platform.
+  profileConnect: {
+    // Opening this resolves to the member's own profile when signed in.
+    startUrl: "https://www.linkedin.com/in/me/",
+    // The canonical member profile URL for a loaded page, or null if it isn't one yet.
+    profileUrl: (url) => linkedInProfileUrl(url),
+    // Whether the platform is showing a sign-in / auth wall.
+    signedOut: (url) => linkedInSignedOut(url),
+  },
+};
+
+const PLATFORM_ADAPTERS = { linkedin: LinkedInAdapter };
+
+// The adapter for a platform id (defaulting to LinkedIn), or null when none is registered.
+function getAdapter(platform) {
+  return PLATFORM_ADAPTERS[platform || DEFAULT_PLATFORM] || null;
+}
+
 chrome.runtime.onInstalled.addListener(async (details) => {
   const { config } = await chrome.storage.local.get("config");
   if (!config) await chrome.storage.local.set({ config: DEFAULTS, jobs: [], runState: { status: "idle" } });
@@ -111,12 +149,15 @@ async function sendCollectWithRetry(tabId, config, retries = 8) {
 
 function compactJob(job = {}) {
   const id = job.job_id || job.id || "";
+  const platform = job.platform || DEFAULT_PLATFORM;
+  const adapter = getAdapter(platform);
   return {
     job_id: String(id),
+    platform,
     title: String(job.title || ""),
     company: String(job.company || ""),
     location: String(job.location || ""),
-    url: String(job.url || (id ? `https://www.linkedin.com/jobs/view/${id}` : ""))
+    url: String((adapter ? adapter.jobUrl(job) : job.url) || "")
   };
 }
 
@@ -339,8 +380,10 @@ async function waitForApplicationPage(tabId, payload, retries) {
 }
 
 async function openApplicationTab(job) {
-  const url = job.url || `https://www.linkedin.com/jobs/view/${job.job_id}`;
-  if (!url || !url.includes("linkedin.com/jobs")) throw new Error("Valid LinkedIn job URL not found.");
+  const adapter = getAdapter(job.platform);
+  if (!adapter) throw new Error(`No adapter is registered for platform "${job.platform}".`);
+  const url = adapter.jobUrl(job);
+  if (!url || !adapter.isJobUrl(url)) throw new Error(`Valid ${adapter.label} job URL not found.`);
   if (applyTabId) {
     try {
       await chrome.tabs.update(applyTabId, { url, active: true });
@@ -376,12 +419,17 @@ function linkedInSignedOut(url) {
   }
 }
 
-// Opens the member's own profile (LinkedIn redirects /in/me/ to it) in a tab next to the
-// JobBuddy page, reads its URL, then closes it and returns to JobBuddy. When LinkedIn asks to
-// sign in, that tab stays open so the user can sign in there.
-async function connectLinkedInProfile(returnTab, timeout = 30000) {
+// Opens the platform's profile page (where the member's own profile loads) in a tab next to
+// the JobBuddy page, reads its URL, then closes it and returns to JobBuddy. When the platform
+// asks to sign in, that tab stays open so the user can sign in there. Platform specifics come
+// from adapter.profileConnect (startUrl / profileUrl / signedOut).
+async function connectProfile(adapter, returnTab, timeout = 30000) {
+  if (!adapter?.profileConnect) {
+    return { ok: false, error: `Connecting ${adapter?.label || "this platform"} is not supported yet.` };
+  }
+  const { startUrl, profileUrl: readProfileUrl, signedOut } = adapter.profileConnect;
   const tab = await chrome.tabs.create({
-    url: "https://www.linkedin.com/in/me/",
+    url: startUrl,
     active: true,
     ...(returnTab?.windowId !== undefined ? { windowId: returnTab.windowId } : {}),
     ...(returnTab?.index !== undefined ? { index: returnTab.index + 1 } : {}),
@@ -392,21 +440,21 @@ async function connectLinkedInProfile(returnTab, timeout = 30000) {
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
       const current = await chrome.tabs.get(tab.id).catch(() => null);
-      if (!current) return { ok: false, error: "The LinkedIn tab was closed before your profile opened." };
+      if (!current) return { ok: false, error: `The ${adapter.label} tab was closed before your profile opened.` };
       const url = current.url || current.pendingUrl || "";
-      const profileUrl = linkedInProfileUrl(url);
+      const profileUrl = readProfileUrl(url);
       if (profileUrl) {
         // Let the profile show briefly so the user sees which account was connected.
         await new Promise(resolve => setTimeout(resolve, 1200));
-        return { ok: true, signedIn: true, profileUrl };
+        return { ok: true, platform: adapter.id, signedIn: true, profileUrl };
       }
-      if (linkedInSignedOut(url)) {
+      if (signedOut(url)) {
         keepOpen = true;
-        return { ok: true, signedIn: false };
+        return { ok: true, platform: adapter.id, signedIn: false };
       }
       await new Promise(resolve => setTimeout(resolve, 300));
     }
-    return { ok: false, error: "LinkedIn did not open your profile. Check that you are signed in to LinkedIn and try again." };
+    return { ok: false, error: `${adapter.label} did not open your profile. Check that you are signed in to ${adapter.label} and try again.` };
   } finally {
     if (!keepOpen) {
       await chrome.tabs.remove(tab.id).catch(() => {});
@@ -654,7 +702,16 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
       return;
     }
     if (message.type === "GET_LINKEDIN_PROFILE") {
-      sendResponse(await connectLinkedInProfile(sender.tab));
+      sendResponse(await connectProfile(getAdapter("linkedin"), sender.tab));
+      return;
+    }
+    if (message.type === "GET_PROFILE") {
+      const adapter = getAdapter(message.platform);
+      if (!adapter) {
+        sendResponse({ ok: false, error: `Platform "${message.platform}" is not supported yet.` });
+        return;
+      }
+      sendResponse(await connectProfile(adapter, sender.tab));
       return;
     }
     if (message.type === "GET_TRACKED_JOBS") {
