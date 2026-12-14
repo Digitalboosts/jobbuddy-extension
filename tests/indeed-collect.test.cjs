@@ -110,3 +110,39 @@ test('reports a clear error, with diagnostics, when the page has no cards', asyn
   assert.match(result.error, /No jobs could be read from Indeed/);
   assert.match(result.error, /beacons 0/);
 });
+
+// A blocking interstitial (e.g. the "Updates to our Terms of Service" modal) sits over the job list
+// and leaves data-jk 0 / beacons 0 until it is dismissed. The collector should click a known safe
+// dismiss control ("Accept Terms") and then read the jobs that were behind it.
+test('dismisses a blocking Terms-of-Service modal, then reads the jobs behind it', async () => {
+  const dom = new JSDOM(`<main class="is-i18n"><div id="jobsearch-Main">
+    <div role="dialog" aria-modal="true" id="tos"><h2>Updates to our Terms of Service</h2>
+      <button type="button">Accept Terms</button></div>
+    <ul id="list"></ul>
+  </div></main>`);
+  const { document } = dom.window;
+  dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 10, height: 10 });
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
+  // Accepting the terms removes the modal and reveals a job card.
+  document.querySelector('#tos button').addEventListener('click', () => {
+    document.querySelector('#tos').remove();
+    document.querySelector('#list').innerHTML =
+      '<li><div class="job_seen_beacon"><div class="cardOutline" data-jk="d146c03b583f487c">' +
+      '<h2 class="jobTitle"><a href="#"><span id="jobTitle-d146c03b583f487c">Python Developer</span></a></h2>' +
+      '<span data-testid="company-name">Root Admin</span><div data-testid="text-location">Remote</div></div></div></li>';
+  });
+  const updates = [];
+  const context = vm.createContext({
+    console: { log() {}, warn() {}, error() {} }, URL, document, window: dom.window, setTimeout,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    location: { href: 'https://in.indeed.com/jobs?q=Developer' },
+    chrome: { runtime: { sendMessage: async (m) => { if (m.type === 'JOBS_UPDATED') updates.push(m); }, onMessage: { addListener() {} }, getManifest: () => ({ version: 'test' }) } },
+  });
+  vm.runInContext(fs.readFileSync('shared.js', 'utf8'), context);
+  vm.runInContext(fs.readFileSync('content-indeed.js', 'utf8'), context);
+  const result = await vm.runInContext(`collect({ searches: [{ term: 'Developer', maxPages: 1, maxJobs: 25 }], delayMs: 1 })`, context);
+  assert.equal(result.ok, true);
+  assert.equal(result.count, 1);
+  assert.equal(updates.at(-1).jobs[0].job_id, 'd146c03b583f487c');
+});

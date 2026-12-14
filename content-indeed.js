@@ -233,9 +233,54 @@ function indeedDiagnostics() {
     `path ${location.pathname}`,
     `data-jk ${count("[data-jk]")}`,
     `beacons ${count(".job_seen_beacon")}`,
-    `captcha ${Boolean(document.querySelector("#challenge, [action*='challenge'], iframe[src*='captcha']"))}`,
+    `challenge ${blockingChallenge()}`,
+    `modal ${count('[role="dialog"], [aria-modal="true"]')}`,
     `text "${compact(document.body?.innerText).slice(0, 120)}"`,
   ].join("; ");
+}
+
+// Indeed interrupts pages with modal interstitials — a Terms-of-Service update, cookie consent, a
+// "save your search" nudge — that sit over the job list or the apply form and block the bot. When
+// one is showing, click a known SAFE dismiss control. Never clicks a destructive or ambiguous
+// button: only an allow-list of accept/continue/close actions, preferring buttons inside a modal.
+const INTERSTITIAL_DISMISS_SELECTORS = [
+  "#onetrust-accept-btn-handler",
+  '[data-testid="accept-cookies"]',
+  '[data-gnav-element-name="CookiePrivacyConsentBanner-accept"]',
+];
+const INTERSTITIAL_DISMISS_TEXT = /^(accept terms|accept all|accept( cookies)?|i agree|agree|got it|continue|ok(ay)?|dismiss|close|not now|maybe later|no thanks)$/i;
+
+function dismissInterstitials() {
+  let dismissed = false;
+  for (const selector of INTERSTITIAL_DISMISS_SELECTORS) {
+    const el = document.querySelector(selector);
+    if (el && isVisible(el)) {
+      el.click();
+      dismissed = true;
+    }
+  }
+  const modals = document.querySelectorAll(
+    '[role="dialog"], [aria-modal="true"], .icl-Modal, [data-testid*="odal"], [id*="odal"]'
+  );
+  for (const root of modals.length ? [...modals] : [document]) {
+    const button = [...root.querySelectorAll("button, a[role=button]")].find(
+      (b) => isVisible(b) && INTERSTITIAL_DISMISS_TEXT.test(compact(b.innerText || b.textContent))
+    );
+    if (button) {
+      console.log("[JobCollector] dismissing an Indeed interstitial:", compact(button.innerText || button.textContent));
+      button.click();
+      dismissed = true;
+    }
+  }
+  return dismissed;
+}
+
+// A human-verification challenge (not a dismissible modal) genuinely blocks the page; the user has
+// to solve it. Only counts a VISIBLE one so Indeed's hidden invisible-recaptcha isn't mistaken for it.
+function blockingChallenge() {
+  return [...document.querySelectorAll(
+    "#challenge, [action*='challenge'], iframe[src*='captcha'], iframe[title*='challenge' i], iframe[src*='hcaptcha'], iframe[src*='recaptcha/api2/bframe']"
+  )].some(isVisible);
 }
 
 async function collect(config) {
@@ -269,7 +314,13 @@ async function collect(config) {
         location.href = current.toString();
         return { ok: true, navigating: true, message: `Indeed page ${page} opened. Press Start again.` };
       }
+      // Clear any modal blocking the list, then wait; if still empty, try once more after a dismiss.
+      dismissInterstitials();
       await waitForIndeedCards();
+      if (!indeedCards().length && dismissInterstitials()) {
+        await sleep(800);
+        await waitForIndeedCards();
+      }
       const cards = indeedCards().slice(0, search.maxJobs || 25);
       console.log("[JobCollector] Indeed found", cards.length, "cards on page", page);
       if (cards.length) cardsFound = true;
@@ -331,6 +382,14 @@ async function collect(config) {
   if (!cardsFound && !seen.size && !stopRequested) {
     const diagnostics = indeedDiagnostics();
     console.log("[JobCollector] No Indeed job cards found. Page details:", diagnostics);
+    // A human-verification challenge needs the user; say so plainly instead of blaming the layout.
+    if (blockingChallenge()) {
+      return {
+        ok: false,
+        error: "Indeed is showing a human-verification challenge on this tab. Open the Indeed tab, complete it, then press Start again." +
+          ` [Details: ${diagnostics}]`,
+      };
+    }
     return {
       ok: false,
       error:
@@ -434,6 +493,7 @@ async function runSmartApplyWizard(job, allowSubmit) {
   await reportApplicationState(job, { status: "opening" });
   for (let step = 0; step < APPLICATION_STEP_LIMIT; step++) {
     if (stopRequested) return { ok: false, status: "stopped", error: "Application stopped." };
+    dismissInterstitials();
     await waitFor(() => continueButton() || submitButton() || applySubmitted(), 8000);
 
     if (applySubmitted()) {
