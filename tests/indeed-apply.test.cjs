@@ -9,7 +9,7 @@ const { JSDOM } = require('jsdom');
 // "Continue" button (its data-testid is hashed per job, so matched by text), the review step has a
 // stable [data-testid="submit-application-button"], and success shows an <h1> "Your application
 // has been submitted!". This harness models that SPA: clicking Continue/Submit swaps the step.
-function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed.com/beta/indeedapply/applyform?jk=d146c03b583f487c' } = {}) {
+function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed.com/beta/indeedapply/applyform?jk=d146c03b583f487c', answer, answers, profile } = {}) {
   const dom = new JSDOM('<main></main>');
   const { document } = dom.window;
   dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 10, height: 10 });
@@ -19,10 +19,14 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
   let index = 0;
   const render = () => {
     document.querySelector('main').innerHTML = steps[index].html;
-    // A "continue" step advances on Continue; a "question" step blocks (validation), so it doesn't.
+    // A "continue" step advances on Continue; a "question" step blocks (validation) unless its
+    // radio is now checked (requiresRadio), modelling Indeed only advancing once answered.
     const cont = [...document.querySelectorAll('button')].find((b) => /^continue$/i.test(b.textContent.trim()));
     if (cont && steps[index].advances !== false) {
-      cont.addEventListener('click', () => { index += 1; render(); });
+      cont.addEventListener('click', () => {
+        if (steps[index].requiresRadio && !document.querySelector('input[type=radio]:checked')) return;
+        index += 1; render();
+      });
     }
     const submit = document.querySelector('[data-testid="submit-application-button"]');
     if (submit) submit.addEventListener('click', () => { index += 1; render(); });
@@ -31,24 +35,34 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
 
   const states = [];
   const context = vm.createContext({
-    console: { log() {}, warn() {}, error() {} }, URL, document, window: dom.window, setTimeout,
+    console: { log() {}, warn() {}, error() {} }, URL, document, window: dom.window, setTimeout, clearTimeout,
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     location: { href },
     chrome: { runtime: {
-      sendMessage: async (message) => { if (message.type === 'APPLICATION_STATE') states.push(message.state.status); },
+      sendMessage: async (message) => {
+        if (message.type === 'APPLICATION_STATE') { states.push(message.state.status); return undefined; }
+        if (message.type === 'ANSWER_APPLICATION_QUESTIONS') return answer;
+        return undefined;
+      },
       onMessage: { addListener() {} },
       getManifest: () => ({ version: 'test' }),
     } },
   });
   vm.runInContext(fs.readFileSync('shared.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync('content-indeed.js', 'utf8'), context);
-  const payload = JSON.stringify({ type: 'APPLY_JOB', job: { job_id: 'd146c03b583f487c' }, allowSubmit });
+  const payload = JSON.stringify({ type: 'APPLY_JOB', job: { job_id: 'd146c03b583f487c' }, allowSubmit, answers, profile });
   return { states, run: () => vm.runInContext(`runIndeedApply(${payload})`, context), raw: (code) => vm.runInContext(code, context) };
 }
 
 const CONTACT = { html: '<h1>Add your contact information</h1><input type="text" value="Avnish"/><button type="button">Continue</button>' };
 const RESUME = { html: '<legend>Choose a resume</legend><input type="radio" checked/><button data-testid="continue-button" type="button">Continue</button>' };
 const QUESTION = { advances: false, html: '<legend>Are you authorized to work?</legend><input type="radio" role="radio"/><input type="radio" role="radio"/><button type="button">Continue</button>' };
+// A screening question that advances once a radio is selected (as the real form does after an answer).
+const ANSWERABLE_Q = { requiresRadio: true, html:
+  '<fieldset><legend>Are you authorized to work in India?</legend>' +
+  '<input type="radio" name="wa" value="yes" id="wa-y"/><label for="wa-y">Yes</label>' +
+  '<input type="radio" name="wa" value="no" id="wa-n"/><label for="wa-n">No</label></fieldset>' +
+  '<button type="button">Continue</button>' };
 const REVIEW = { html: '<h1>Review your application</h1><button data-testid="submit-application-button" type="submit">Submit</button>' };
 const SUCCESS = { html: '<h1>Your application has been submitted!</h1>' };
 
@@ -86,4 +100,28 @@ test('pageJobId reads the job key from a smartapply URL, even when url-encoded',
     href: 'https://smartapply.indeed.com/beta/indeedapply/applyform?continue=%2Fviewjob%3Fjk%3Dd146c03b583f487c',
   });
   assert.equal(raw('ContentAdapter.pageJobId()'), 'd146c03b583f487c');
+});
+
+test('answers a screening question from the backend answer-bank, then advances and submits', async () => {
+  const { states, run } = harness([CONTACT, ANSWERABLE_Q, REVIEW, SUCCESS], {
+    allowSubmit: true,
+    answer: { ok: true, answers: {}, list: [{ answer: 'Yes' }] },
+  });
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'submitted');
+  assert.ok(states.includes('filling'));
+});
+
+test('uses a pre-seeded answer without calling the backend', async () => {
+  let backendCalls = 0;
+  const { run } = harness([ANSWERABLE_Q, REVIEW, SUCCESS], {
+    allowSubmit: true,
+    answers: { 'Are you authorized to work in India?': 'Yes' },
+    // If the backend were called it would return nothing, so reaching SUBMITTED proves the seed was used.
+    answer: (backendCalls++, undefined),
+  });
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'submitted');
 });

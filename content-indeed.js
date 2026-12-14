@@ -487,9 +487,215 @@ async function waitFor(predicate, timeout = 8000, poll = 250) {
   return Boolean(predicate());
 }
 
-// Walk the smartapply wizard: advance pre-filled steps with Continue, stop (handing back to the
-// user) on a step that needs an answer, and submit only on the review step (when enabled).
-async function runSmartApplyWizard(job, allowSubmit) {
+// ---- Indeed apply: answer screening questions from the backend answer-bank -----------------
+// Mirrors content.js's LinkedIn flow: read the step's UNANSWERED questions, ask the background
+// worker (which calls the user's backend), and fill the fields. Pre-filled fields (name, phone,
+// address, an already-selected resume) are never touched. Nothing is guessed — a question the
+// backend can't answer is left blank, so Continue won't advance and the walker stops for the user.
+
+// React-safe value setter: drive the prototype's native setter + input/change so React sees the edit.
+function setNativeValue(element, value) {
+  const prototype = Object.getPrototypeOf(element);
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, "value");
+  if (descriptor?.set) descriptor.set.call(element, value);
+  else element.value = value;
+  element.dispatchEvent(new Event("input", { bubbles: true }));
+  element.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+const sameAnswer = (a, b) => {
+  const l = compact(a).toLowerCase();
+  const r = compact(b).toLowerCase();
+  return Boolean(l && r) && l === r;
+};
+
+// The option matching an answer: exact first, then an unambiguous leading match ("Yes, I am" -> "Yes").
+function chooseOption(options, answer) {
+  const exact = options.find((o) => sameAnswer(o.value, answer) || sameAnswer(o.label, answer));
+  if (exact) return exact;
+  let text = compact(answer).toLowerCase();
+  if (text === "true") text = "yes";
+  if (text === "false") text = "no";
+  if (!text) return null;
+  const leading = options.filter((o) => {
+    const label = compact(o.label || o.value).toLowerCase();
+    return label && (text === label || text.startsWith(`${label} `) || text.startsWith(`${label},`) || text.startsWith(`${label}.`));
+  });
+  return leading.length === 1 ? leading[0] : null;
+}
+
+const labelForId = (id) => {
+  if (!id) return null;
+  try {
+    return document.querySelector(`label[for="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id}"]`);
+  } catch {
+    return null;
+  }
+};
+
+// The human-readable label for a field or group, from aria-labelledby, a <label>, or a <fieldset>.
+function fieldLabel(el) {
+  const byIds = (el.getAttribute?.("aria-labelledby") || "")
+    .split(/\s+/).map((id) => document.getElementById(id)).filter(Boolean)
+    .map((n) => compact(n.innerText || n.textContent)).join(" ");
+  if (byIds) return byIds;
+  const own = labelForId(el.getAttribute?.("id"));
+  if (own) return compact(own.innerText || own.textContent);
+  const wrap = el.closest?.("label");
+  if (wrap) return compact(wrap.innerText || wrap.textContent);
+  const legend = el.closest?.("fieldset")?.querySelector("legend");
+  if (legend) return compact(legend.innerText || legend.textContent);
+  const group = el.closest?.('[role="group"], [role="radiogroup"]');
+  if (group?.getAttribute("aria-label")) return compact(group.getAttribute("aria-label"));
+  return "";
+}
+
+const optionLabel = (input) => {
+  const lab = labelForId(input.getAttribute("id")) || input.closest("label");
+  return compact(lab?.innerText || lab?.textContent || input.getAttribute("aria-label") || input.value);
+};
+
+// The QUESTION label for a radio/checkbox group — the fieldset legend or group label, NOT the
+// clicked option's own <label> (which is the answer text like "Yes"). Falls back to a nearby heading.
+function groupLabel(el) {
+  const legend = el.closest?.("fieldset")?.querySelector("legend");
+  if (legend) return compact(legend.innerText || legend.textContent);
+  const group = el.closest?.('[role="group"], [role="radiogroup"]');
+  if (group) {
+    const labelled = document.getElementById(group.getAttribute("aria-labelledby") || "");
+    if (labelled) return compact(labelled.innerText || labelled.textContent);
+    if (group.getAttribute("aria-label")) return compact(group.getAttribute("aria-label"));
+  }
+  for (let node = el.parentElement, hops = 0; node && hops < 5; node = node.parentElement, hops++) {
+    const heading = node.querySelector("legend, h1, h2, h3, h4, [role=heading]");
+    const textValue = compact(heading?.innerText || heading?.textContent);
+    if (textValue) return textValue;
+  }
+  return "";
+}
+
+// The step's UNANSWERED questions. Pre-filled fields are excluded, so the walker never overwrites
+// the member's contact/address/resume — only what still needs an answer is returned.
+function indeedStepQuestions() {
+  const questions = [];
+
+  // Radio groups (by name, else shared testid, else fieldset).
+  const groups = new Map();
+  for (const input of [...document.querySelectorAll('input[type="radio"]')].filter(isVisible)) {
+    const key = input.name || input.getAttribute("data-testid") || `fs:${[...document.querySelectorAll("fieldset")].indexOf(input.closest("fieldset"))}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(input);
+  }
+  for (const [key, inputs] of groups) {
+    if (inputs.some((i) => i.checked)) continue; // already answered
+    const label = groupLabel(inputs[0]);
+    if (!label) continue;
+    questions.push({ key: `radio:${key}`, label, type: "radio", options: inputs.map((i) => ({ value: i.value, label: optionLabel(i) })), inputs });
+  }
+
+  // Selects with nothing chosen yet.
+  for (const select of [...document.querySelectorAll("select")].filter(isVisible)) {
+    const chosen = select.options[select.selectedIndex];
+    if (chosen && chosen.value && !/^(select|choose|please)/i.test(chosen.text)) continue;
+    const label = fieldLabel(select);
+    if (!label) continue;
+    questions.push({ key: `select:${label}`, label, type: "select",
+      options: [...select.options].filter((o) => o.value).map((o) => ({ value: o.value, label: compact(o.text) })), inputs: [select] });
+  }
+
+  // Empty text / number / tel inputs and textareas (skip Indeed's recaptcha token field).
+  for (const field of [...document.querySelectorAll('input[type="text"], input[type="number"], input[type="tel"], textarea')].filter(isVisible)) {
+    if (field.getAttribute("data-testid") === "g-recaptcha-response" || compact(field.value)) continue;
+    const label = fieldLabel(field);
+    if (!label) continue;
+    questions.push({ key: `text:${label}`, label, type: "text", options: [], inputs: [field] });
+  }
+  return questions;
+}
+
+// The question text sent to the backend: "<label> (<opt1>/<opt2>)" for a choice, else the label.
+const questionTextForApi = (q) => {
+  const options = (q.options || []).map((o) => o.label || o.value).filter(Boolean);
+  return options.length ? `${q.label} (${options.join("/")})` : q.label;
+};
+
+function applyAnswerToQuestion(q, answer) {
+  if (answer === undefined || answer === null || answer === "") return false;
+  if (q.type === "radio") {
+    const option = chooseOption(q.options, typeof answer === "boolean" ? (answer ? "Yes" : "No") : answer);
+    const index = option ? q.options.indexOf(option) : -1;
+    if (index < 0) return false;
+    if (!q.inputs[index].checked) q.inputs[index].click();
+    return q.inputs[index].checked;
+  }
+  if (q.type === "select") {
+    const option = chooseOption(q.options, String(answer));
+    if (!option) return false;
+    setNativeValue(q.inputs[0], option.value);
+    return true;
+  }
+  setNativeValue(q.inputs[0], String(answer));
+  return true;
+}
+
+// Ask the background worker (which calls the user's backend) to answer the given question strings.
+async function sendAnswerRequest(message) {
+  let timer;
+  try {
+    return await Promise.race([
+      chrome.runtime.sendMessage(message),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Answer API timeout.")), 55000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Fill the step's unanswered questions: first from any pre-seeded answers, then by asking the
+// backend for the rest. Returns true only when every question was answered.
+async function answerStepQuestions(payload) {
+  const questions = indeedStepQuestions();
+  if (!questions.length) return true;
+
+  const seeded = payload?.answers || {};
+  const unresolved = [];
+  for (const q of questions) {
+    const pre = seeded[q.key] ?? seeded[q.label];
+    if (pre !== undefined && applyAnswerToQuestion(q, pre)) continue;
+    unresolved.push(q);
+  }
+  if (!unresolved.length) return true;
+
+  const apiQuestions = unresolved.map(questionTextForApi);
+  console.log("[JobCollector] Indeed asking backend to answer:", apiQuestions);
+  const response = await sendAnswerRequest({
+    type: "ANSWER_APPLICATION_QUESTIONS",
+    questions: apiQuestions,
+    preferences: payload?.profile?.preferences || {},
+    withScreenshot: false,
+  }).catch((e) => ({ ok: false, error: e.message }));
+  if (!response?.ok) {
+    console.warn("[JobCollector] Indeed answer API failed:", response?.error);
+    return false;
+  }
+
+  let allAnswered = true;
+  unresolved.forEach((q, i) => {
+    const value = (response.answers && (response.answers[q.label] ?? response.answers[apiQuestions[i]])) ?? response.list?.[i]?.answer;
+    if (value === undefined || value === null || value === "" || !applyAnswerToQuestion(q, value)) {
+      console.warn("[JobCollector] no usable backend answer for:", q.label);
+      allAnswered = false;
+    }
+  });
+  await sleep(300); // let React settle the applied values before Continue
+  return allAnswered;
+}
+
+// Walk the smartapply wizard: advance pre-filled steps with Continue, answer screening questions
+// from the backend answer-bank, stop (handing back to the user) on a step it still can't complete,
+// and submit only on the review step (when enabled).
+async function runSmartApplyWizard(payload, allowSubmit) {
+  const job = payload?.job || {};
   await reportApplicationState(job, { status: "opening" });
   for (let step = 0; step < APPLICATION_STEP_LIMIT; step++) {
     if (stopRequested) return { ok: false, status: "stopped", error: "Application stopped." };
@@ -526,18 +732,21 @@ async function runSmartApplyWizard(job, allowSubmit) {
       await reportApplicationState(job, { status: "manual" });
       return { ok: false, status: "manual", needsUser: true, reason: "This Indeed step has no Continue button the bot recognises. Please finish it on Indeed." };
     }
+    // Fill any unanswered questions on this step from the backend before advancing.
     await reportApplicationState(job, { status: "filling" });
+    await answerStepQuestions(payload);
     const before = stepSignature();
     next.scrollIntoView?.({ block: "center" });
     next.click();
     // Advanced if the signature changes, Submit appears, or the page confirms submission.
     const advanced = await waitFor(() => submitButton() || applySubmitted() || stepSignature() !== before, 7000);
     if (!advanced) {
-      // Still on the same step after Continue → Indeed wants an answer the bot won't guess.
+      // Still on the same step after answering + Continue → the backend had no answer the field
+      // accepts (or it's a field the bot doesn't fill). Hand it back; nothing is guessed.
       await reportApplicationState(job, { status: "manual" });
       return {
         ok: false, status: "manual", needsUser: true,
-        reason: "This Indeed step needs an answer (e.g. a screening question). The bot won't guess — answer it on Indeed and it'll continue.",
+        reason: "This Indeed step needs an answer the answer-bank couldn't provide. Please answer it on Indeed and it'll continue.",
       };
     }
   }
@@ -551,7 +760,7 @@ async function runIndeedApply(payload) {
 
   // On smartapply: drive the wizard. On a viewjob page: click Apply to start it; the flow then
   // resumes on smartapply after the navigation.
-  if (onSmartApply()) return runSmartApplyWizard(job, allowSubmit);
+  if (onSmartApply()) return runSmartApplyWizard(payload, allowSubmit);
 
   const applyButton = viewjobApplyButton();
   if (!applyButton) {
@@ -565,7 +774,7 @@ async function runIndeedApply(payload) {
   applyButton.click();
   // Clicking Apply usually navigates to smartapply (this script is then torn down and the
   // application resumes there). If instead it opens in-page, pick the wizard up right away.
-  if (await waitFor(onSmartApply, 8000)) return runSmartApplyWizard(job, allowSubmit);
+  if (await waitFor(onSmartApply, 8000)) return runSmartApplyWizard(payload, allowSubmit);
   return { ok: true, status: "opening", navigating: true };
 }
 
