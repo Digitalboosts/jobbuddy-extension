@@ -1,0 +1,89 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const { JSDOM } = require('jsdom');
+
+// smartapply.indeed.com is a single-page wizard (verified against saved steps on 2026-12-14):
+// one /beta/indeedapply/applyform route whose body swaps per step. The primary action is a
+// "Continue" button (its data-testid is hashed per job, so matched by text), the review step has a
+// stable [data-testid="submit-application-button"], and success shows an <h1> "Your application
+// has been submitted!". This harness models that SPA: clicking Continue/Submit swaps the step.
+function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed.com/beta/indeedapply/applyform?jk=d146c03b583f487c' } = {}) {
+  const dom = new JSDOM('<main></main>');
+  const { document } = dom.window;
+  dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 10, height: 10 });
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
+
+  let index = 0;
+  const render = () => {
+    document.querySelector('main').innerHTML = steps[index].html;
+    // A "continue" step advances on Continue; a "question" step blocks (validation), so it doesn't.
+    const cont = [...document.querySelectorAll('button')].find((b) => /^continue$/i.test(b.textContent.trim()));
+    if (cont && steps[index].advances !== false) {
+      cont.addEventListener('click', () => { index += 1; render(); });
+    }
+    const submit = document.querySelector('[data-testid="submit-application-button"]');
+    if (submit) submit.addEventListener('click', () => { index += 1; render(); });
+  };
+  render();
+
+  const states = [];
+  const context = vm.createContext({
+    console: { log() {}, warn() {}, error() {} }, URL, document, window: dom.window, setTimeout,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    location: { href },
+    chrome: { runtime: {
+      sendMessage: async (message) => { if (message.type === 'APPLICATION_STATE') states.push(message.state.status); },
+      onMessage: { addListener() {} },
+      getManifest: () => ({ version: 'test' }),
+    } },
+  });
+  vm.runInContext(fs.readFileSync('shared.js', 'utf8'), context);
+  vm.runInContext(fs.readFileSync('content-indeed.js', 'utf8'), context);
+  const payload = JSON.stringify({ type: 'APPLY_JOB', job: { job_id: 'd146c03b583f487c' }, allowSubmit });
+  return { states, run: () => vm.runInContext(`runIndeedApply(${payload})`, context), raw: (code) => vm.runInContext(code, context) };
+}
+
+const CONTACT = { html: '<h1>Add your contact information</h1><input type="text" value="Avnish"/><button type="button">Continue</button>' };
+const RESUME = { html: '<legend>Choose a resume</legend><input type="radio" checked/><button data-testid="continue-button" type="button">Continue</button>' };
+const QUESTION = { advances: false, html: '<legend>Are you authorized to work?</legend><input type="radio" role="radio"/><input type="radio" role="radio"/><button type="button">Continue</button>' };
+const REVIEW = { html: '<h1>Review your application</h1><button data-testid="submit-application-button" type="submit">Submit</button>' };
+const SUCCESS = { html: '<h1>Your application has been submitted!</h1>' };
+
+test('walks pre-filled steps and stops at review without submitting by default (safety)', async () => {
+  const { states, run } = harness([CONTACT, RESUME, REVIEW, SUCCESS], { allowSubmit: false });
+  const result = await run();
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 'manual');
+  assert.equal(result.needsUser, true);
+  assert.match(result.reason, /review step/i);
+  // It never reached a "submitted" state.
+  assert.ok(!states.includes('submitted'));
+  assert.ok(!states.includes('submitting'));
+});
+
+test('submits on the review step when allowSubmit is enabled, and confirms success', async () => {
+  const { states, run } = harness([CONTACT, RESUME, REVIEW, SUCCESS], { allowSubmit: true });
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'submitted');
+  assert.ok(states.includes('submitting'));
+  assert.equal(states.at(-1), 'submitted');
+});
+
+test('stops for the user on a screening question it will not guess', async () => {
+  const { run } = harness([CONTACT, QUESTION, REVIEW], { allowSubmit: true });
+  const result = await run();
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 'manual');
+  assert.match(result.reason, /needs an answer|screening question/i);
+});
+
+test('pageJobId reads the job key from a smartapply URL, even when url-encoded', () => {
+  const { raw } = harness([REVIEW], {
+    href: 'https://smartapply.indeed.com/beta/indeedapply/applyform?continue=%2Fviewjob%3Fjk%3Dd146c03b583f487c',
+  });
+  assert.equal(raw('ContentAdapter.pageJobId()'), 'd146c03b583f487c');
+});

@@ -11,9 +11,7 @@
 // postingKey and logScreenshot. The small DOM helpers below are local to this script; Indeed
 // pages never load content.js, so there is no collision with its same-named helpers.
 
-const INDEED_NOT_IMPLEMENTED = "Indeed support is not implemented yet.";
-
-// Set by a STOP message so an in-flight collect() stops between cards.
+// Set by a STOP message so an in-flight collect() or apply() stops between steps.
 let stopRequested = false;
 
 // ---- small DOM helpers (mirror content.js; defined here because that file isn't loaded on Indeed) ----
@@ -48,9 +46,19 @@ const extractExperienceMentions = (description) => {
 };
 
 // ---- Indeed job ids ----------------------------------------------------------------------
-// Indeed job ids appear in the URL as jk=<id> or vjk=<id>, and on a card as data-jk=<id>.
-const indeedJobIdFrom = (value) =>
-  String(value || "").match(/[?&](?:vjk|jk)=([0-9a-fA-F]+)/)?.[1] || "";
+// Indeed job ids appear in the URL as jk=<id> or vjk=<id>, and on a card as data-jk=<id>. On the
+// smartapply apply form the key is nested inside an encoded continue/return URL (jk%3D...), so try
+// the decoded URL too — background matches the apply tab to the job by this id (pageJobId).
+const indeedJobIdFrom = (value) => {
+  const raw = String(value || "");
+  const direct = raw.match(/[?&](?:vjk|jk)=([0-9a-fA-F]+)/)?.[1];
+  if (direct) return direct;
+  try {
+    return decodeURIComponent(raw).match(/[?&](?:vjk|jk)=([0-9a-fA-F]+)/)?.[1] || "";
+  } catch {
+    return "";
+  }
+};
 
 // The Indeed origin to build canonical URLs against: the current regional domain
 // (in.indeed.com, uk.indeed.com, …) when we're on Indeed, else the generic domain. Read from
@@ -338,15 +346,186 @@ async function collect(config) {
   return { ok: true, count: all.length, limitReached: seen.size >= totalLimit };
 }
 
+// ---- Indeed apply (smartapply.indeed.com wizard) ------------------------------------------
+//
+// SAFETY: applying SUBMITS a real job application, and this flow has NOT been verified end-to-end
+// on a live Indeed job yet. Until a live dry-run confirms it reaches the review step correctly,
+// the walker STOPS at review WITHOUT submitting (status "manual"), so nothing is sent by accident.
+// Flip INDEED_ALLOW_SUBMIT to true (or pass payload.allowSubmit) once a dry-run has been watched.
+const INDEED_ALLOW_SUBMIT = false;
+
+const APPLICATION_STEP_LIMIT = 12;
+
+const onSmartApply = () => /(^|\.)smartapply\.indeed\.com$/i.test(new URL(location.href).hostname);
+
+// Report application progress to the background worker, in content.js's APPLICATION_STATE shape, so
+// the dashboard's application state machine reacts to Indeed exactly as it does to LinkedIn.
+async function reportApplicationState(job, state) {
+  await chrome.runtime.sendMessage({ type: "APPLICATION_STATE", state: { job, ...state } }).catch(() => {});
+}
+
+const isVisible = (el) => {
+  if (!el) return false;
+  const rect = el.getBoundingClientRect?.();
+  if (!rect || !(rect.width || rect.height)) return false;
+  const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+  return !style || (style.visibility !== "hidden" && style.display !== "none");
+};
+
+const buttonLabel = (el) =>
+  compact(`${el?.innerText || el?.textContent || ""} ${el?.getAttribute?.("aria-label") || ""}`);
+
+// The step's primary "Continue" button. Its data-testid is hashed per job, so match on text; never
+// return the exit ("Save and …") or feedback buttons.
+function continueButton() {
+  const stable = document.querySelector('[data-testid="continue-button"]');
+  if (stable && isVisible(stable)) return stable;
+  return (
+    [...document.querySelectorAll("button")].find(
+      (b) => isVisible(b) && /^continue\b/i.test(buttonLabel(b)) && !/save and|report an issue/i.test(buttonLabel(b))
+    ) || null
+  );
+}
+
+// The review step's Submit button is stable across jobs.
+const submitButton = () => {
+  const b = document.querySelector('[data-testid="submit-application-button"]');
+  return b && isVisible(b) ? b : null;
+};
+
+// The confirmation shown after a successful submit.
+const applySubmitted = () =>
+  /your application has been submitted/i.test(compact(document.querySelector("h1")?.textContent)) ||
+  Boolean(document.querySelector('[data-testid="post-apply-page"], [data-testid="application-confirmation"]'));
+
+// A fingerprint of the current wizard step, to tell whether clicking Continue advanced it.
+function stepSignature() {
+  const heading = compact(document.querySelector('[data-testid$="-heading"], h1, legend')?.textContent).slice(0, 80);
+  const fields = document.querySelectorAll("input:not([type=hidden]), textarea, select, [role=radio]").length;
+  return `${new URL(location.href).pathname}|${heading}|${fields}`;
+}
+
+// The job's Apply button on a viewjob page (starts smartapply). Clicking it navigates away; the
+// application then resumes on smartapply (background re-sends RESUME_APPLY after the navigation).
+function viewjobApplyButton() {
+  const bySelector = document.querySelector(
+    '#indeedApplyButton, [data-testid="indeedApplyButton"] button, [data-testid="viewjob-indeed-apply"] button, [data-testid="primary-apply-action"] button, [data-testid="indeedApplyButton"], [data-testid="viewjob-indeed-apply"]'
+  );
+  if (bySelector && isVisible(bySelector)) return bySelector;
+  return (
+    [...document.querySelectorAll("button, a[role=button]")].find(
+      (b) => isVisible(b) && /^(easily )?apply( now)?\b/i.test(buttonLabel(b))
+    ) || null
+  );
+}
+
+async function waitFor(predicate, timeout = 8000, poll = 250) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    if (predicate()) return true;
+    await sleep(poll);
+  }
+  return Boolean(predicate());
+}
+
+// Walk the smartapply wizard: advance pre-filled steps with Continue, stop (handing back to the
+// user) on a step that needs an answer, and submit only on the review step (when enabled).
+async function runSmartApplyWizard(job, allowSubmit) {
+  await reportApplicationState(job, { status: "opening" });
+  for (let step = 0; step < APPLICATION_STEP_LIMIT; step++) {
+    if (stopRequested) return { ok: false, status: "stopped", error: "Application stopped." };
+    await waitFor(() => continueButton() || submitButton() || applySubmitted(), 8000);
+
+    if (applySubmitted()) {
+      await reportApplicationState(job, { status: "submitted" });
+      return { ok: true, status: "submitted" };
+    }
+
+    // Review step: the stable Submit button is present.
+    if (submitButton()) {
+      if (!allowSubmit) {
+        await reportApplicationState(job, { status: "manual" });
+        return {
+          ok: false, status: "manual", needsUser: true,
+          reason: "Reached Indeed's review step. Auto-submit is off in this version — review and submit it yourself.",
+        };
+      }
+      await reportApplicationState(job, { status: "submitting" });
+      submitButton().click();
+      if (await waitFor(applySubmitted, 10000)) {
+        await reportApplicationState(job, { status: "submitted" });
+        return { ok: true, status: "submitted" };
+      }
+      await reportApplicationState(job, { status: "manual" });
+      return { ok: false, status: "manual", needsUser: true, reason: "Clicked Submit but Indeed did not confirm. Please finish it on Indeed." };
+    }
+
+    // An ordinary step: advance it, then check it actually moved on.
+    const next = continueButton();
+    if (!next) {
+      await reportApplicationState(job, { status: "manual" });
+      return { ok: false, status: "manual", needsUser: true, reason: "This Indeed step has no Continue button the bot recognises. Please finish it on Indeed." };
+    }
+    await reportApplicationState(job, { status: "filling" });
+    const before = stepSignature();
+    next.scrollIntoView?.({ block: "center" });
+    next.click();
+    // Advanced if the signature changes, Submit appears, or the page confirms submission.
+    const advanced = await waitFor(() => submitButton() || applySubmitted() || stepSignature() !== before, 7000);
+    if (!advanced) {
+      // Still on the same step after Continue → Indeed wants an answer the bot won't guess.
+      await reportApplicationState(job, { status: "manual" });
+      return {
+        ok: false, status: "manual", needsUser: true,
+        reason: "This Indeed step needs an answer (e.g. a screening question). The bot won't guess — answer it on Indeed and it'll continue.",
+      };
+    }
+  }
+  await reportApplicationState(job, { status: "manual" });
+  return { ok: false, status: "manual", needsUser: true, reason: "Indeed's application had more steps than expected; please finish it on Indeed." };
+}
+
+async function runIndeedApply(payload) {
+  const job = payload?.job || {};
+  const allowSubmit = INDEED_ALLOW_SUBMIT || payload?.allowSubmit === true;
+
+  // On smartapply: drive the wizard. On a viewjob page: click Apply to start it; the flow then
+  // resumes on smartapply after the navigation.
+  if (onSmartApply()) return runSmartApplyWizard(job, allowSubmit);
+
+  const applyButton = viewjobApplyButton();
+  if (!applyButton) {
+    return {
+      ok: false, status: "manual", needsUser: true,
+      reason: "Couldn't find Indeed's Apply button on this job — it may apply on the company site, or the layout changed.",
+    };
+  }
+  await reportApplicationState(job, { status: "opening" });
+  applyButton.scrollIntoView?.({ block: "center" });
+  applyButton.click();
+  // Clicking Apply usually navigates to smartapply (this script is then torn down and the
+  // application resumes there). If instead it opens in-page, pick the wizard up right away.
+  if (await waitFor(onSmartApply, 8000)) return runSmartApplyWizard(job, allowSubmit);
+  return { ok: true, status: "opening", navigating: true };
+}
+
 const ContentAdapter = {
   id: "indeed",
   collect: (config) => collect(config),
-  // TODO(I3): drive the Indeed apply form (smartapply.indeed.com iframe flow).
-  apply: async (_payload) => {
-    throw new Error(INDEED_NOT_IMPLEMENTED);
+  apply: (payload) => runIndeedApply(payload),
+  // The Indeed job id for the current page (used for APPLICATION_PAGE_READY). On smartapply the key
+  // is in the URL (possibly url-encoded); fall back to the apply page's own links/forms.
+  pageJobId: () => {
+    const fromUrl = indeedJobIdFrom(location.href);
+    if (fromUrl) return fromUrl;
+    if (onSmartApply()) {
+      for (const el of document.querySelectorAll("a[href*='jk='], form[action*='jk='], [data-jk]")) {
+        const id = el.getAttribute("data-jk") || indeedJobIdFrom(el.getAttribute("href") || el.getAttribute("action") || "");
+        if (id) return id;
+      }
+    }
+    return "";
   },
-  // The Indeed job id for the current page (used for APPLICATION_PAGE_READY).
-  pageJobId: () => indeedJobIdFrom(location.href),
 };
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
