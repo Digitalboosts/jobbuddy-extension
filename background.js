@@ -34,6 +34,11 @@ const LinkedInAdapter = {
   isJobUrl(url) {
     return typeof url === "string" && url.includes("linkedin.com/jobs");
   },
+  // Build a search URL from a search spec. Delegates to shared.js's buildSearchUrl (LinkedIn's
+  // filter vocabulary); kept as an adapter method so automated collection stays platform-neutral.
+  searchUrl(search = {}) {
+    return buildSearchUrl(search);
+  },
   // How "Connect account" reads the signed-in member's profile for this platform.
   profileConnect: {
     // Opening this resolves to the member's own profile when signed in.
@@ -687,8 +692,13 @@ async function runAutomatedCollection(config) {
       if (collectionStopped) break;
       const { jobs = [] } = await chrome.storage.local.get("jobs");
       if (config.maxTotalJobs && jobs.length >= config.maxTotalJobs) break;
-      const url = buildSearchUrl(search);
-      console.log("[JobCollector:bg] opening search URL:", url);
+      // Each search runs on its own platform (defaulting to the config's, then LinkedIn), so the
+      // right board opens and the matching content script (per manifest) is injected.
+      const platform = search.platform || config.platform || DEFAULT_PLATFORM;
+      const adapter = getAdapter(platform);
+      if (!adapter) throw new Error(`No adapter is registered for platform "${platform}".`);
+      const url = adapter.searchUrl(search);
+      console.log(`[JobCollector:bg] opening ${adapter.label} search URL:`, url);
       if (automationTabId) await chrome.tabs.update(automationTabId, { url, active: true });
       else automationTabId = (await chrome.tabs.create({ url, active: true })).id;
 
@@ -698,7 +708,7 @@ async function runAutomatedCollection(config) {
       // One opening per result page, plus a spare for a redirect; more than that is a reload loop.
       let navigationsLeft = (search.maxPages || 1) + 1;
       while (result?.navigating && !collectionStopped) {
-        if (navigationsLeft-- <= 0) throw new Error("LinkedIn kept redirecting the search page, so collection stopped. Please try again.");
+        if (navigationsLeft-- <= 0) throw new Error(`${adapter.label} kept redirecting the search page, so collection stopped. Please try again.`);
         console.log("[JobCollector:bg] content script asked to navigate again:", result.message);
         await waitForContentReady(automationTabId);
         result = await sendCollectWithRetry(automationTabId, { ...config, searches: [search] });
