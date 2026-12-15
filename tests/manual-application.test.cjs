@@ -198,19 +198,26 @@ test('stops resuming after repeated page reloads', async () => {
 });
 
 // --- auto-submit toggle plumbing: START_APPLY { allowSubmit } -> apply payload ----------------
-test('START_APPLY persists the per-run allowSubmit flag (default off)', async () => {
-  const { state, run } = harness();
-  state.jobs = [{ job_id: '1' }];
-  await run("startManualApplication({ job: { job_id: '1' } })");
-  assert.equal(state.applicationAllowSubmit, false);
+// allowSubmit is a tri-state passed through as-is; each content adapter picks its own default when
+// it is absent (LinkedIn submits unless explicitly false, Indeed only when explicitly true).
+test('START_APPLY passes allowSubmit through verbatim (absent / true / false)', async () => {
+  const absent = harness();
+  absent.state.jobs = [{ job_id: '1' }];
+  await absent.run("startManualApplication({ job: { job_id: '1' } })");
+  assert.equal(absent.state.applicationAllowSubmit, undefined);
 
-  const second = harness();
-  second.state.jobs = [{ job_id: '1' }];
-  await second.run("startManualApplication({ job: { job_id: '1' }, allowSubmit: true })");
-  assert.equal(second.state.applicationAllowSubmit, true);
+  const on = harness();
+  on.state.jobs = [{ job_id: '1' }];
+  await on.run("startManualApplication({ job: { job_id: '1' }, allowSubmit: true })");
+  assert.equal(on.state.applicationAllowSubmit, true);
+
+  const off = harness();
+  off.state.jobs = [{ job_id: '1' }];
+  await off.run("startManualApplication({ job: { job_id: '1' }, allowSubmit: false })");
+  assert.equal(off.state.applicationAllowSubmit, false);
 });
 
-test('the apply + resume payloads carry allowSubmit from storage', async () => {
+test('the apply + resume payloads carry allowSubmit from storage verbatim', async () => {
   const { state, run } = harness({ stubStartApplication: false });
   await run(`
     openApplicationTab = async () => 42;
@@ -218,15 +225,16 @@ test('the apply + resume payloads carry allowSubmit from storage', async () => {
     var payloads = [];
     sendApplyWithRetry = async (tabId, payload) => { payloads.push(payload); return { ok: true }; };
   `);
-  // Nothing stored -> the bot stops at review (allowSubmit false).
+  // Nothing stored -> allowSubmit is left undefined (the adapter decides per platform).
   await run("startApplication({ job_id: '1' }, {})");
   assert.equal(run('payloads[0].type'), 'APPLY_JOB');
-  assert.equal(run('payloads[0].allowSubmit'), false);
-  // Flag on (as START_APPLY { allowSubmit:true } stores it) -> the bot may submit.
-  state.applicationAllowSubmit = true;
+  assert.equal(run('payloads[0].allowSubmit'), undefined);
+  // Explicitly off -> false flows through (LinkedIn then stops at review).
+  state.applicationAllowSubmit = false;
   await run("startApplication({ job_id: '1' }, {})");
-  assert.equal(run('payloads[1].allowSubmit'), true);
-  // A page reload resumes with the same flag.
+  assert.equal(run('payloads[1].allowSubmit'), false);
+  // Explicitly on -> true, and a page reload resumes with the same value.
+  state.applicationAllowSubmit = true;
   state.applicationState = { status: 'filling', job: { job_id: '1', url: 'https://smartapply.indeed.com/x' } };
   await run("resumeApplication()");
   assert.equal(run('payloads[2].type'), 'RESUME_APPLY');

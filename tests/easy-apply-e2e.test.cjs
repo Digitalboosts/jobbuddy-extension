@@ -122,7 +122,7 @@ function linkedInDialog(window, pages) {
   return dialog;
 }
 
-async function runApplication(pages, apiAnswer, onAsk) {
+async function runApplication(pages, apiAnswer, onAsk, opts = {}) {
   const window = setupWindow();
   const asked = [];
   const screenshots = [];
@@ -144,7 +144,7 @@ async function runApplication(pages, apiAnswer, onAsk) {
   window.console = process.env.E2E_DEBUG ? console : { log() {}, warn() {}, error() {}, table() {} };
   const dialog = linkedInDialog(window, pages);
   window.eval(fs.readFileSync(process.env.CONTENT_JS || 'content.js', 'utf8'));
-  const result = await window.eval(`runEasyApply({ type: 'APPLY_JOB', job: { job_id: '1' }, profile: {}, answers: {} })`)
+  const result = await window.eval(`runEasyApply({ type: 'APPLY_JOB', job: { job_id: '1' }, profile: {}, answers: {}, allowSubmit: ${JSON.stringify(opts.allowSubmit)} })`)
     .catch(error => ({ ok: false, error: error.message }));
   return { result, asked, screenshots, statuses, document: window.document };
 }
@@ -292,4 +292,14 @@ test('closing the application while paused ends it with a clear error', { skip }
   });
   assert.equal(result.ok, false);
   assert.match(result.error, /closed before it was submitted/);
+});
+
+test('with auto-submit off, the bot fills the form then stops at review without submitting', { skip }, async () => {
+  const pages = [[question('legend', 'Are you comfortable working in an onsite setting?', { preselect: 'No' })]];
+  const { result, document } = await runApplication(pages, (q) => answersByQuestion[q], null, { allowSubmit: false });
+  assert.equal(result.status, 'manual');
+  assert.equal(result.needsUser, true);
+  assert.match(result.reason, /review|submit it yourself/i);
+  // The dialog was never submitted — it is left on the form for the user.
+  assert.doesNotMatch(document.body.textContent, /Application submitted/);
 });

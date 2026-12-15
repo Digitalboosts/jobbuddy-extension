@@ -281,9 +281,10 @@ async function startManualApplication(message) {
     const profile = message.profile || {};
     await chrome.storage.local.set({ applicationQueue: { active: false, pending: [] }, applicationCancelled: false,
       applicationProfile: profile, applicationBackend: message.backend || {}, applicationAnswers: {},
-      // Per-run "let the bot press Submit" flag. Only Indeed's adapter honours it (LinkedIn always
-      // submits); it defaults off, so the bot fills everything and stops at review for the user.
-      applicationAllowSubmit: message.allowSubmit === true });
+      // Per-run "let the bot press Submit" choice, passed through as a tri-state (true/false/undefined).
+      // Each content adapter applies its own default when it is absent: LinkedIn submits unless this is
+      // explicitly false; Indeed only submits when it is explicitly true.
+      applicationAllowSubmit: message.allowSubmit });
     const applicationState = await setApplicationState({ status: "opening", job });
     startApplication(job, profile).catch(error => setApplicationState({ status: "error", job, error: error.message }));
     return { ok: true, applicationState };
@@ -503,12 +504,12 @@ async function startApplication(job, profile, answers = {}) {
   await waitForContentReady(tabId, 2500).catch(() => {});
   if ((await chrome.storage.local.get("applicationCancelled")).applicationCancelled) return;
   await setApplicationState({ status: "filling", job });
-  const { applicationAllowSubmit = false } = await chrome.storage.local.get("applicationAllowSubmit");
+  const { applicationAllowSubmit } = await chrome.storage.local.get("applicationAllowSubmit");
   await sendApplyWithRetry(tabId, { type: "APPLY_JOB", job, profile, answers, allowSubmit: applicationAllowSubmit });
 }
 
 async function resumeApplication() {
-  const { applicationState, applicationProfile = {}, applicationAnswers = {}, applicationAllowSubmit = false } =
+  const { applicationState, applicationProfile = {}, applicationAnswers = {}, applicationAllowSubmit } =
     await chrome.storage.local.get(["applicationState", "applicationProfile", "applicationAnswers", "applicationAllowSubmit"]);
   const job = compactJob(applicationState?.job || {});
   if (!job.url) throw new Error("Job URL to resume the application was not found.");

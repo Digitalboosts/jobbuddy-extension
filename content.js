@@ -1787,6 +1787,9 @@ async function runEasyApply(payload) {
     job: payload.job,
     profile: payload.profile || {},
     answers: payload.answers || {},
+    // Tri-state: submit unless the dashboard explicitly turned auto-submit off for this run.
+    // (undefined — legacy / one-click paths — keeps LinkedIn's always-submit behaviour.)
+    allowSubmit: payload.allowSubmit,
     apiAskedKeys: new Set(),
     screenshotAskedKeys: new Set(),
     resumeFile: previous?.resumeFile || null,
@@ -1836,6 +1839,14 @@ async function runEasyApplySteps() {
       modal = action.modal;
       const submit = action.submit;
       if (submit) {
+        // Auto-submit off for this run: everything is filled, but the user presses Submit.
+        if (activeApplication.allowSubmit === false) {
+          await reportApplicationState({ status: "manual" });
+          return {
+            ok: false, status: "manual", needsUser: true,
+            reason: "Reached LinkedIn's review step. Auto-submit is off — review the application and submit it yourself.",
+          };
+        }
         await checkpoint();
         await reportApplicationState({ status: "submitting" });
         clickElement(submit);
