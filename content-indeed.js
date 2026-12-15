@@ -1,11 +1,13 @@
-// JobBuddy — Indeed content adapter (Phase 1, Step I2: collect()).
+// JobBuddy — Indeed content adapter (Phase 1).
 //
 // This is the Indeed half of the platform adapter contract, mirroring content.js (LinkedIn):
 // it exposes a ContentAdapter { id, collect, apply, pageJobId } and a message listener that
 // dispatches through it. collect() scrapes Indeed's search-results page and returns the SAME
 // job-object shape as LinkedIn so the rest of the pipeline (background, dashboard, scoring)
-// needs no Indeed-specific branches. apply() is still a loud stub — the Indeed apply flow
-// (smartapply.indeed.com) is the next step (I3).
+// needs no Indeed-specific branches. apply() drives the smartapply.indeed.com single-page
+// wizard: it dismisses interstitials, answers screening questions from the backend answer-bank,
+// and submits only on the review step when allowSubmit is set (otherwise it stops for the user).
+// NOTE: collect + apply are covered by jsdom tests but NOT yet verified against a live Indeed run.
 //
 // shared.js (loaded before this file) provides buildSearchUrl (LinkedIn-only — not used here),
 // postingKey and logScreenshot. The small DOM helpers below are local to this script; Indeed
