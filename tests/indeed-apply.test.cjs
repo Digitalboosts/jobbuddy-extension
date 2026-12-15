@@ -160,3 +160,15 @@ test('dismissInterstitials clicks Accept Terms inside a modal, but not a Continu
   assert.equal(dismissed, true);
   assert.deepEqual(clicks, ['Accept Terms']);
 });
+
+test('selects the first resume on a resume step with none pre-selected, then advances and submits', async () => {
+  const RESUME_UNPICKED = { requiresRadio: true, html:
+    '<fieldset><legend>Choose a resume</legend>' +
+    '<input type="radio" name="res" value="r1" id="res-1"/><label for="res-1">Avnish_CV.pdf</label>' +
+    '<input type="radio" name="res" value="r2" id="res-2"/><label for="res-2">Avnish_2024.pdf</label></fieldset>' +
+    '<button type="button">Continue</button>' };
+  const { run } = harness([RESUME_UNPICKED, REVIEW, SUCCESS], { allowSubmit: true });
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'submitted');
+});

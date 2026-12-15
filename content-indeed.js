@@ -702,9 +702,70 @@ async function answerStepQuestions(payload) {
   return allAnswered;
 }
 
-// Walk the smartapply wizard: advance pre-filled steps with Continue, answer screening questions
-// from the backend answer-bank, stop (handing back to the user) on a step it still can't complete,
-// and submit only on the review step (when enabled).
+// ---- Indeed apply: resume step (choose an existing resume, or upload the backend one) ----------
+const RESUME_LABEL = /\b(resume|cv|curriculum\s*vitae)\b/i;
+const NOT_RESUME = /cover[\s_-]*letter|certificate|portfolio|photo|transcript/i;
+
+function dataUrlToFile(file) {
+  if (!file?.dataUrl) return null;
+  const [meta, encoded] = String(file.dataUrl).split(",");
+  if (!encoded) return null;
+  const mime = meta.match(/data:([^;]+)/)?.[1] || file.type || "application/pdf";
+  const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+  return new File([bytes], file.name || "resume.pdf", { type: mime });
+}
+
+function setFileInput(input, file) {
+  const asFile = dataUrlToFile(file);
+  if (!asFile) return false;
+  const transfer = new DataTransfer();
+  transfer.items.add(asFile);
+  input.files = transfer.files;
+  input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+  return true;
+}
+
+// The smartapply resume step is usually a chooser of the member's uploaded resumes, often with one
+// already selected (then we just pass through). If none is selected, pick the first (most recent);
+// if the step only offers an upload and nothing is attached, upload the backend resume. Returns
+// true when it selected/uploaded one, so the walker treats the step as answered.
+async function handleResumeStep() {
+  const radios = [...document.querySelectorAll('input[type="radio"]')].filter(isVisible);
+  if (radios.length && !radios.some((r) => r.checked)) {
+    const resumeOptions = radios.filter((r) => RESUME_LABEL.test(groupLabel(r) || ""));
+    if (resumeOptions.length) {
+      console.log("[JobCollector] Indeed: selecting the first available resume.");
+      resumeOptions[0].click();
+      await sleep(200);
+      return true;
+    }
+  }
+  // A resume file input is often visually hidden behind a styled button, so don't require it to be
+  // visible — identify it by its resume-related context and only when nothing is attached yet.
+  const fileInput = [...document.querySelectorAll('input[type="file"]')].find((input) => {
+    const context = `${input.getAttribute("name") || ""} ${input.getAttribute("aria-label") || ""} ${compact(input.closest("fieldset, section, form, div")?.innerText || "")}`;
+    return RESUME_LABEL.test(context) && !NOT_RESUME.test(context) && !(input.files && input.files.length);
+  });
+  if (fileInput) {
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "GET_BACKEND_RESUME" });
+      if (response?.ok && response.file?.dataUrl && setFileInput(fileInput, response.file)) {
+        console.log("[JobCollector] Indeed: uploaded the backend resume.");
+        await sleep(400);
+        return true;
+      }
+      console.warn("[JobCollector] Indeed: no backend resume to upload.", response?.error || "");
+    } catch (e) {
+      console.warn("[JobCollector] Indeed resume upload failed:", e.message);
+    }
+  }
+  return false;
+}
+
+// Walk the smartapply wizard: advance pre-filled steps with Continue, choose/upload the resume,
+// answer screening questions from the backend answer-bank, stop (handing back to the user) on a
+// step it still can't complete, and submit only on the review step (when enabled).
 async function runSmartApplyWizard(payload, allowSubmit) {
   const job = payload?.job || {};
   await reportApplicationState(job, { status: "opening" });
@@ -743,8 +804,9 @@ async function runSmartApplyWizard(payload, allowSubmit) {
       await reportApplicationState(job, { status: "manual" });
       return { ok: false, status: "manual", needsUser: true, reason: "This Indeed step has no Continue button the bot recognises. Please finish it on Indeed." };
     }
-    // Fill any unanswered questions on this step from the backend before advancing.
+    // Choose/upload a resume if this is the resume step, then fill any unanswered questions.
     await reportApplicationState(job, { status: "filling" });
+    await handleResumeStep();
     await answerStepQuestions(payload);
     const before = stepSignature();
     next.scrollIntoView?.({ block: "center" });
