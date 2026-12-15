@@ -248,7 +248,11 @@ const INTERSTITIAL_DISMISS_SELECTORS = [
   '[data-testid="accept-cookies"]',
   '[data-gnav-element-name="CookiePrivacyConsentBanner-accept"]',
 ];
+// Inside a real modal, a Continue/OK/Close/dismiss button IS the way to close it.
 const INTERSTITIAL_DISMISS_TEXT = /^(accept terms|accept all|accept( cookies)?|i agree|agree|got it|continue|ok(ay)?|dismiss|close|not now|maybe later|no thanks)$/i;
+// Across the bare page (no modal detected) only an UNAMBIGUOUS consent button is safe to click:
+// never a wizard control like "Continue"/"OK", which legitimately drives the apply form itself.
+const INTERSTITIAL_CONSENT_TEXT = /^(accept terms|accept all|accept( cookies)?|i agree|agree|got it)$/i;
 
 function dismissInterstitials() {
   let dismissed = false;
@@ -259,12 +263,17 @@ function dismissInterstitials() {
       dismissed = true;
     }
   }
-  const modals = document.querySelectorAll(
+  const modals = [...document.querySelectorAll(
     '[role="dialog"], [aria-modal="true"], .icl-Modal, [data-testid*="odal"], [id*="odal"]'
-  );
-  for (const root of modals.length ? [...modals] : [document]) {
+  )].filter(isVisible);
+  // Only scan the whole document (with the strict consent regex) when there is no modal, so the
+  // apply walker's own Continue/OK buttons are never clicked out from under it.
+  const targets = modals.length
+    ? modals.map((root) => ({ root, pattern: INTERSTITIAL_DISMISS_TEXT }))
+    : [{ root: document, pattern: INTERSTITIAL_CONSENT_TEXT }];
+  for (const { root, pattern } of targets) {
     const button = [...root.querySelectorAll("button, a[role=button]")].find(
-      (b) => isVisible(b) && INTERSTITIAL_DISMISS_TEXT.test(compact(b.innerText || b.textContent))
+      (b) => isVisible(b) && pattern.test(compact(b.innerText || b.textContent))
     );
     if (button) {
       console.log("[JobCollector] dismissing an Indeed interstitial:", compact(button.innerText || button.textContent));

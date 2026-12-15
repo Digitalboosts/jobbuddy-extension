@@ -125,3 +125,38 @@ test('uses a pre-seeded answer without calling the backend', async () => {
   assert.equal(result.ok, true);
   assert.equal(result.status, 'submitted');
 });
+
+// --- dismissInterstitials safety: it must never click the apply wizard's own controls ----------
+function dismissContext(bodyHtml) {
+  const dom = new JSDOM(`<main>${bodyHtml}</main>`);
+  const { document } = dom.window;
+  dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 10, height: 10 });
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
+  const clicks = [];
+  [...document.querySelectorAll('button')].forEach((b) =>
+    b.addEventListener('click', () => clicks.push(b.textContent.trim())));
+  const context = vm.createContext({
+    console: { log() {}, warn() {}, error() {} }, URL, document, window: dom.window, setTimeout, clearTimeout,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    location: { href: 'https://smartapply.indeed.com/beta/indeedapply/applyform' },
+    chrome: { runtime: { sendMessage: async () => {}, onMessage: { addListener() {} }, getManifest: () => ({ version: 'test' }) } },
+  });
+  vm.runInContext(fs.readFileSync('shared.js', 'utf8'), context);
+  vm.runInContext(fs.readFileSync('content-indeed.js', 'utf8'), context);
+  const dismissed = vm.runInContext('dismissInterstitials()', context);
+  return { dismissed, clicks };
+}
+
+test('dismissInterstitials ignores a bare-page Continue button (never pre-advances the walker)', () => {
+  const { dismissed, clicks } = dismissContext('<h1>Add your contact information</h1><button type="button">Continue</button>');
+  assert.equal(dismissed, false);
+  assert.deepEqual(clicks, []);
+});
+
+test('dismissInterstitials clicks Accept Terms inside a modal, but not a Continue outside it', () => {
+  const { dismissed, clicks } = dismissContext(
+    '<div role="dialog" aria-modal="true"><h2>Updates to our Terms of Service</h2><button type="button">Accept Terms</button></div>' +
+    '<button type="button">Continue</button>');
+  assert.equal(dismissed, true);
+  assert.deepEqual(clicks, ['Accept Terms']);
+});
