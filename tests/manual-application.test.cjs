@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 
-function harness() {
+function harness({ stubStartApplication = true } = {}) {
   const state = {};
   const started = [];
   const event = () => ({ addListener() {}, removeListener() {} });
@@ -21,7 +21,7 @@ function harness() {
     started
   });
   vm.runInContext(fs.readFileSync('background.js', 'utf8'), context);
-  vm.runInContext('startApplication = async job => { started.push(job.job_id); };', context);
+  if (stubStartApplication) vm.runInContext('startApplication = async job => { started.push(job.job_id); };', context);
   state.jobs = [{ job_id: '1' }, { job_id: '2' }];
   state.applicationQueue = { active: true, pending: structuredClone(state.jobs), currentJobId: null, submitted: 0, failed: 0 };
   return { state, started, run: code => vm.runInContext(code, context) };
@@ -195,4 +195,40 @@ test('stops resuming after repeated page reloads', async () => {
   `);
   await assert.rejects(run("sendApplyWithRetry(42, { type: 'APPLY_JOB', job: { job_id: '1' } }, 1)"), /Message port closed/);
   assert.equal(run('commands'), 3);
+});
+
+// --- auto-submit toggle plumbing: START_APPLY { allowSubmit } -> apply payload ----------------
+test('START_APPLY persists the per-run allowSubmit flag (default off)', async () => {
+  const { state, run } = harness();
+  state.jobs = [{ job_id: '1' }];
+  await run("startManualApplication({ job: { job_id: '1' } })");
+  assert.equal(state.applicationAllowSubmit, false);
+
+  const second = harness();
+  second.state.jobs = [{ job_id: '1' }];
+  await second.run("startManualApplication({ job: { job_id: '1' }, allowSubmit: true })");
+  assert.equal(second.state.applicationAllowSubmit, true);
+});
+
+test('the apply + resume payloads carry allowSubmit from storage', async () => {
+  const { state, run } = harness({ stubStartApplication: false });
+  await run(`
+    openApplicationTab = async () => 42;
+    waitForContentReady = async () => {};
+    var payloads = [];
+    sendApplyWithRetry = async (tabId, payload) => { payloads.push(payload); return { ok: true }; };
+  `);
+  // Nothing stored -> the bot stops at review (allowSubmit false).
+  await run("startApplication({ job_id: '1' }, {})");
+  assert.equal(run('payloads[0].type'), 'APPLY_JOB');
+  assert.equal(run('payloads[0].allowSubmit'), false);
+  // Flag on (as START_APPLY { allowSubmit:true } stores it) -> the bot may submit.
+  state.applicationAllowSubmit = true;
+  await run("startApplication({ job_id: '1' }, {})");
+  assert.equal(run('payloads[1].allowSubmit'), true);
+  // A page reload resumes with the same flag.
+  state.applicationState = { status: 'filling', job: { job_id: '1', url: 'https://smartapply.indeed.com/x' } };
+  await run("resumeApplication()");
+  assert.equal(run('payloads[2].type'), 'RESUME_APPLY');
+  assert.equal(run('payloads[2].allowSubmit'), true);
 });

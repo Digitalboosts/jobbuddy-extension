@@ -280,7 +280,10 @@ async function startManualApplication(message) {
     }
     const profile = message.profile || {};
     await chrome.storage.local.set({ applicationQueue: { active: false, pending: [] }, applicationCancelled: false,
-      applicationProfile: profile, applicationBackend: message.backend || {}, applicationAnswers: {} });
+      applicationProfile: profile, applicationBackend: message.backend || {}, applicationAnswers: {},
+      // Per-run "let the bot press Submit" flag. Only Indeed's adapter honours it (LinkedIn always
+      // submits); it defaults off, so the bot fills everything and stops at review for the user.
+      applicationAllowSubmit: message.allowSubmit === true });
     const applicationState = await setApplicationState({ status: "opening", job });
     startApplication(job, profile).catch(error => setApplicationState({ status: "error", job, error: error.message }));
     return { ok: true, applicationState };
@@ -500,12 +503,13 @@ async function startApplication(job, profile, answers = {}) {
   await waitForContentReady(tabId, 2500).catch(() => {});
   if ((await chrome.storage.local.get("applicationCancelled")).applicationCancelled) return;
   await setApplicationState({ status: "filling", job });
-  await sendApplyWithRetry(tabId, { type: "APPLY_JOB", job, profile, answers });
+  const { applicationAllowSubmit = false } = await chrome.storage.local.get("applicationAllowSubmit");
+  await sendApplyWithRetry(tabId, { type: "APPLY_JOB", job, profile, answers, allowSubmit: applicationAllowSubmit });
 }
 
 async function resumeApplication() {
-  const { applicationState, applicationProfile = {}, applicationAnswers = {} } =
-    await chrome.storage.local.get(["applicationState", "applicationProfile", "applicationAnswers"]);
+  const { applicationState, applicationProfile = {}, applicationAnswers = {}, applicationAllowSubmit = false } =
+    await chrome.storage.local.get(["applicationState", "applicationProfile", "applicationAnswers", "applicationAllowSubmit"]);
   const job = compactJob(applicationState?.job || {});
   if (!job.url) throw new Error("Job URL to resume the application was not found.");
   let tabId = applyTabId || (await chrome.storage.local.get("applicationTabId")).applicationTabId;
@@ -523,7 +527,8 @@ async function resumeApplication() {
     type: "RESUME_APPLY",
     job,
     profile: applicationProfile,
-    answers: applicationAnswers
+    answers: applicationAnswers,
+    allowSubmit: applicationAllowSubmit
   });
 }
 
@@ -848,7 +853,8 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
         applicationState: APPLICATION_IDLE,
         applicationProfile: {},
         applicationBackend: {},
-        applicationAnswers: {}
+        applicationAnswers: {},
+        applicationAllowSubmit: false
       });
       sendResponse({ ok: true });
       return;
