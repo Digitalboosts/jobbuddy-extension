@@ -486,7 +486,13 @@ function viewjobApplyButton() {
   if (bySelector && isVisible(bySelector)) return bySelector;
   return (
     [...document.querySelectorAll("button, a[role=button]")].find(
-      (b) => isVisible(b) && /^(easily )?apply( now)?\b/i.test(buttonLabel(b))
+      (b) =>
+        isVisible(b) &&
+        /^(easily )?apply( now)?\b/i.test(buttonLabel(b)) &&
+        // "Apply on company site" / "Apply on employer site" leave Indeed entirely — clicking them
+        // navigates off-site and the bot can't drive the external form, so don't treat them as the
+        // Indeed Apply button (they're surfaced as a manual hand-back instead).
+        !/on (the )?(company|employer)('s)? (site|website)/i.test(buttonLabel(b))
     ) || null
   );
 }
@@ -839,9 +845,18 @@ async function runIndeedApply(payload) {
 
   const applyButton = viewjobApplyButton();
   if (!applyButton) {
+    // Some Indeed jobs show a non-standard apply action the bot can't drive end-to-end:
+    // "Update resume to apply" (needs an Indeed resume first) or "Apply on company site"
+    // (leaves Indeed entirely). Name the specific case so the user knows it isn't a crash.
+    const nonStandard = [...document.querySelectorAll("button, a[role=button], a")].find(
+      (b) => isVisible(b) && /update resume to apply|apply on (the )?(company|employer)/i.test(buttonLabel(b))
+    );
     return {
       ok: false, status: "manual", needsUser: true,
-      reason: "Couldn't find Indeed's Apply button on this job — it may apply on the company site, or the layout changed.",
+      reason: nonStandard
+        ? "This Indeed job can't be auto-applied — it applies on the company site or needs an Indeed resume first (\"" +
+          buttonLabel(nonStandard).trim() + "\"). Open it and apply manually."
+        : "Couldn't find Indeed's Apply button on this job — it may apply on the company site, or the layout changed.",
     };
   }
   await reportApplicationState(job, { status: "opening" });

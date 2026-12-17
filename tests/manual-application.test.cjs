@@ -106,6 +106,36 @@ test('a job page LinkedIn redirects to its home page fails at once with the reas
   assert.equal(run('commands'), 0);
 });
 
+test("surfaces the adapter's own failure reason, not a hardcoded LinkedIn message", async () => {
+  // content-indeed reports `reason` (content.js reports `error`); either must reach the user,
+  // so an Indeed failure never reads "LinkedIn application failed."
+  const { run } = harness();
+  run(`
+    chrome.tabs.sendMessage = async (id, message) => {
+      if (message.type === 'APPLICATION_PAGE_READY') return { jobId: '1', readyState: 'complete' };
+      return { ok: false, status: 'manual', needsUser: true, reason: 'This Indeed job applies on the company site.' };
+    };
+  `);
+  await assert.rejects(
+    run("sendApplyWithRetry(42, { type: 'APPLY_JOB', job: { job_id: '1' } }, 1)"),
+    (err) => /This Indeed job applies on the company site\./.test(err.message) && !/LinkedIn/.test(err.message)
+  );
+});
+
+test('a bare ok:false failure falls back to a platform-neutral message', async () => {
+  const { run } = harness();
+  run(`
+    chrome.tabs.sendMessage = async (id, message) => {
+      if (message.type === 'APPLICATION_PAGE_READY') return { jobId: '1', readyState: 'complete' };
+      return { ok: false };
+    };
+  `);
+  await assert.rejects(
+    run("sendApplyWithRetry(42, { type: 'APPLY_JOB', job: { job_id: '1' } }, 1)"),
+    (err) => /could not be completed/i.test(err.message) && !/LinkedIn/.test(err.message)
+  );
+});
+
 test('a job page still loading or on the job is not taken for a redirect', async () => {
   const { run } = harness();
   run(`

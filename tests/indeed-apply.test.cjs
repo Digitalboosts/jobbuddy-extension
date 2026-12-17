@@ -172,3 +172,33 @@ test('selects the first resume on a resume step with none pre-selected, then adv
   assert.equal(result.ok, true);
   assert.equal(result.status, 'submitted');
 });
+
+// On a viewjob page (not smartapply), some jobs show an apply action the bot can't drive
+// end-to-end. It must hand back with a clear, specific reason — not a silent/misleading failure.
+const VIEWJOB = 'https://www.indeed.com/viewjob?jk=d146c03b583f487c';
+
+test('names the case for an "Update resume to apply" job instead of a vague failure', async () => {
+  const UPDATE_RESUME = { html: '<h2>React Front-End Engineer</h2><button type="button">Update resume to apply</button>' };
+  const { run } = harness([UPDATE_RESUME], { href: VIEWJOB });
+  const result = await run();
+  assert.equal(result.ok, false);
+  assert.equal(result.needsUser, true);
+  assert.match(result.reason, /can't be auto-applied/);
+  assert.match(result.reason, /Update resume to apply/);
+});
+
+test('names the case for an "Apply on company site" job', async () => {
+  const COMPANY_SITE = { html: '<h2>Backend Engineer</h2><a role="button" href="https://acme.example/jobs">Apply on company site</a>' };
+  const { run } = harness([COMPANY_SITE], { href: VIEWJOB });
+  const result = await run();
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /company site|Indeed resume/);
+});
+
+test('falls back to a generic reason when no apply action is recognised at all', async () => {
+  const NO_BUTTON = { html: '<h2>Data Scientist</h2><p>This listing has expired.</p>' };
+  const { run } = harness([NO_BUTTON], { href: VIEWJOB });
+  const result = await run();
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /Couldn't find Indeed's Apply button/);
+});

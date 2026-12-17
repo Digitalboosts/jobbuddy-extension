@@ -389,7 +389,9 @@ async function sendApplyWithRetry(tabId, payload, retries = 30) {
       }
       throw error;
     }
-    if (result?.ok === false) throw new Error(result.error || "LinkedIn application failed.");
+    // Surface the adapter's own reason (content-indeed reports `reason`, LinkedIn `error`) instead
+    // of a hardcoded, platform-specific message — otherwise an Indeed failure reads "LinkedIn ...".
+    if (result?.ok === false) throw new Error(result.error || result.reason || "The application could not be completed.");
     return result;
   }
 }
