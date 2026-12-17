@@ -50,9 +50,8 @@ const LinkedInAdapter = {
   },
 };
 
-// Indeed adapter (Phase 1, in progress). The URL helpers are real; the content-side scraping
-// and apply logic live in content-indeed.js and are not implemented yet. Indeed's signed-in
-// profile lookup differs from LinkedIn, so profileConnect is null until it is built.
+// Indeed adapter. The content-side scraping and apply logic live in content-indeed.js. Indeed's
+// signed-in profile lookup differs from LinkedIn, so profileConnect is null until it is built.
 const IndeedAdapter = {
   id: "indeed",
   label: "Indeed",
@@ -80,6 +79,14 @@ const PLATFORM_ADAPTERS = { linkedin: LinkedInAdapter, indeed: IndeedAdapter };
 // The adapter for a platform id (defaulting to LinkedIn), or null when none is registered.
 function getAdapter(platform) {
   return PLATFORM_ADAPTERS[platform || DEFAULT_PLATFORM] || null;
+}
+
+// The platform for a job: its tagged platform when valid, else inferred from its URL (so jobs
+// collected before platform tagging still resolve the right adapter), else the default.
+function platformForJob(job = {}) {
+  if (job.platform && PLATFORM_ADAPTERS[job.platform]) return job.platform;
+  const url = String(job.url || "");
+  return Object.keys(PLATFORM_ADAPTERS).find((id) => PLATFORM_ADAPTERS[id].isJobUrl(url)) || DEFAULT_PLATFORM;
 }
 
 chrome.runtime.onInstalled.addListener(async (details) => {
@@ -179,7 +186,7 @@ async function sendCollectWithRetry(tabId, config, retries = 8) {
 
 function compactJob(job = {}) {
   const id = job.job_id || job.id || "";
-  const platform = job.platform || DEFAULT_PLATFORM;
+  const platform = platformForJob(job);
   const adapter = getAdapter(platform);
   return {
     job_id: String(id),

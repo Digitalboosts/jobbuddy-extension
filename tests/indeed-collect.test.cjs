@@ -75,6 +75,9 @@ test('collects Indeed jobs in the LinkedIn job-object shape', async () => {
     ['3bb30983b93608fc', 'QA Engineer', 'Adra Product Studio', 'Coimbatore, Tamil Nadu'],
     ['d5d84121f674af3e', 'Backend Developer', 'Initech', 'Bengaluru, Karnataka']
   ]);
+  // Every job is tagged with its platform, so the apply path resolves the Indeed adapter (not
+  // LinkedIn) — otherwise apply fails with "Valid LinkedIn job URL not found".
+  assert.ok(collected.every(job => job.platform === 'indeed'));
   // Canonical view URL on the current regional domain, from the job key.
   assert.equal(collected[0].url, 'https://in.indeed.com/viewjob?jk=d146c03b583f487c');
   // The detail pane's description is read on click, and marks the job fully collected.

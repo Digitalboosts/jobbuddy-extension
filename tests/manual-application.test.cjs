@@ -240,3 +240,19 @@ test('the apply + resume payloads carry allowSubmit from storage verbatim', asyn
   assert.equal(run('payloads[2].type'), 'RESUME_APPLY');
   assert.equal(run('payloads[2].allowSubmit'), true);
 });
+
+// --- platform resolution: an Indeed job must resolve the Indeed adapter (not LinkedIn) -----------
+test('an Indeed job resolves the Indeed adapter, so apply does not fail with a LinkedIn-URL error', () => {
+  const { run } = harness();
+  // Tagged platform, and platform inferred from the URL, both resolve to Indeed.
+  assert.equal(run("platformForJob({ platform: 'indeed', url: 'x' })"), 'indeed');
+  assert.equal(run("platformForJob({ url: 'https://in.indeed.com/viewjob?jk=abc' })"), 'indeed');
+  // LinkedIn / unknown still resolve as before.
+  assert.equal(run("platformForJob({ url: 'https://www.linkedin.com/jobs/view/1' })"), 'linkedin');
+  assert.equal(run("platformForJob({})"), 'linkedin');
+  // The compacted Indeed job keeps an Indeed URL that passes the Indeed adapter's isJobUrl —
+  // exactly the check openApplicationTab makes before opening the apply tab.
+  const job = run("compactJob({ job_id: 'abc', url: 'https://in.indeed.com/viewjob?jk=abc' })");
+  assert.equal(job.platform, 'indeed');
+  assert.equal(run(`getAdapter('indeed').isJobUrl(${JSON.stringify(job.url)})`), true);
+});

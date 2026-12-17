@@ -185,6 +185,7 @@ async function collectIndeedCard(card, search, page, configuredExperienceYears, 
 
   return {
     job_id: id,
+    platform: "indeed",
     title,
     company,
     location: jobLocation,
@@ -360,6 +361,7 @@ async function collect(config) {
             seen.add(String(id));
             all.push({
               job_id: id,
+              platform: "indeed",
               title: text(card, ["h2.jobTitle", ".jobTitle"]),
               company: text(card, ["[data-testid='company-name']"]),
               location: text(card, ["[data-testid='text-location']"]),
