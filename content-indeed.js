@@ -786,7 +786,9 @@ async function runSmartApplyWizard(payload, allowSubmit) {
   for (let step = 0; step < APPLICATION_STEP_LIMIT; step++) {
     if (stopRequested) return { ok: false, status: "stopped", error: "Application stopped." };
     dismissInterstitials();
-    await waitFor(() => continueButton() || submitButton() || applySubmitted(), 8000);
+    // The review module is iframe-heavy and renders its Submit button late (it can also re-render
+    // once as "1 new update"), so wait generously for a step's primary control to appear.
+    await waitFor(() => continueButton() || submitButton() || applySubmitted(), 15000);
 
     if (applySubmitted()) {
       await reportApplicationState(job, { status: "submitted" });
@@ -815,6 +817,12 @@ async function runSmartApplyWizard(payload, allowSubmit) {
     // An ordinary step: advance it, then check it actually moved on.
     const next = continueButton();
     if (!next) {
+      // The primary button may still be rendering (slow/async review module). Don't give up on the
+      // first miss: wait once more for submit/continue/confirmation, then re-run this same step.
+      if (await waitFor(() => submitButton() || continueButton() || applySubmitted(), 12000)) {
+        step -= 1;
+        continue;
+      }
       await reportApplicationState(job, { status: "manual" });
       return { ok: false, status: "manual", needsUser: true, reason: "This Indeed step has no Continue button the bot recognises. Please finish it on Indeed." };
     }

@@ -17,8 +17,8 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
   Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
 
   let index = 0;
-  const render = () => {
-    document.querySelector('main').innerHTML = steps[index].html;
+  const paint = (html) => {
+    document.querySelector('main').innerHTML = html;
     // A "continue" step advances on Continue; a "question" step blocks (validation) unless its
     // radio is now checked (requiresRadio), modelling Indeed only advancing once answered.
     const cont = [...document.querySelectorAll('button')].find((b) => /^continue$/i.test(b.textContent.trim()));
@@ -33,6 +33,16 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
     const submit = document.querySelector('[data-testid="submit-application-button"]')
       || [...document.querySelectorAll('button')].find((b) => /^submit\b.*\bapplication\b/i.test(b.textContent.trim()));
     if (submit) submit.addEventListener('click', () => { index += 1; render(); });
+  };
+  const render = () => {
+    // appearsAfter models the iframe-heavy review module that renders its primary button late: the
+    // step shows a spinner first, then paints its real content after the given delay (ms).
+    if (steps[index].appearsAfter) {
+      document.querySelector('main').innerHTML = '<p>Loading…</p>';
+      setTimeout(() => paint(steps[index].html), steps[index].appearsAfter);
+    } else {
+      paint(steps[index].html);
+    }
   };
   render();
 
@@ -89,6 +99,17 @@ test('recognises a review step whose Submit button has no testid (text only), an
   assert.equal(result.ok, true);
   assert.equal(result.status, 'submitted');
   assert.ok(states.includes('submitting'), 'should reach the submitting state, not hand back as manual');
+});
+
+test('waits for a review step whose Submit button renders late, instead of giving up', async () => {
+  // The real review-module is iframe-heavy and paints its Submit button a beat after navigation.
+  // The walker must not report "no Continue button" on the first miss — it must wait and submit.
+  const REVIEW_LATE = { appearsAfter: 1500, html: REVIEW.html };
+  const { states, run } = harness([CONTACT, REVIEW_LATE, SUCCESS], { allowSubmit: true });
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'submitted');
+  assert.ok(!states.includes('manual'), 'should never hand back as manual when the button just rendered late');
 });
 
 test('submits on the review step when allowSubmit is enabled, and confirms success', async () => {
