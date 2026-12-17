@@ -28,7 +28,10 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
         index += 1; render();
       });
     }
-    const submit = document.querySelector('[data-testid="submit-application-button"]');
+    // The real review step's Submit button is usually [data-testid=submit-application-button], but
+    // some layouts drop the testid and the button only reads "Submit your application".
+    const submit = document.querySelector('[data-testid="submit-application-button"]')
+      || [...document.querySelectorAll('button')].find((b) => /^submit\b.*\bapplication\b/i.test(b.textContent.trim()));
     if (submit) submit.addEventListener('click', () => { index += 1; render(); });
   };
   render();
@@ -76,6 +79,16 @@ test('walks pre-filled steps and stops at review without submitting by default (
   // It never reached a "submitted" state.
   assert.ok(!states.includes('submitted'));
   assert.ok(!states.includes('submitting'));
+});
+
+test('recognises a review step whose Submit button has no testid (text only), and submits', async () => {
+  // Matches the live layout where the button only reads "Submit your application" (no stable testid).
+  const REVIEW_TEXT = { html: '<h1>Review the contents of this job</h1><button type="submit">Submit your application</button>' };
+  const { states, run } = harness([CONTACT, REVIEW_TEXT, SUCCESS], { allowSubmit: true });
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'submitted');
+  assert.ok(states.includes('submitting'), 'should reach the submitting state, not hand back as manual');
 });
 
 test('submits on the review step when allowSubmit is enabled, and confirms success', async () => {

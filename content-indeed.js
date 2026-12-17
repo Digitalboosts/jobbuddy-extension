@@ -459,10 +459,16 @@ function continueButton() {
   );
 }
 
-// The review step's Submit button is stable across jobs.
+// The review step's Submit button. Its data-testid is stable on most jobs, but some review
+// layouts drop it; the button then only reads "Submit your application", so fall back to text.
 const submitButton = () => {
-  const b = document.querySelector('[data-testid="submit-application-button"]');
-  return b && isVisible(b) ? b : null;
+  const stable = document.querySelector('[data-testid="submit-application-button"]');
+  if (stable && isVisible(stable)) return stable;
+  return (
+    [...document.querySelectorAll("button, a[role=button]")].find(
+      (b) => isVisible(b) && /^submit\b.*\bapplication\b/i.test(buttonLabel(b))
+    ) || null
+  );
 };
 
 // The confirmation shown after a successful submit.
@@ -787,7 +793,7 @@ async function runSmartApplyWizard(payload, allowSubmit) {
       return { ok: true, status: "submitted" };
     }
 
-    // Review step: the stable Submit button is present.
+    // Review step: the Submit button is present (stable testid, or "Submit your application" text).
     if (submitButton()) {
       if (!allowSubmit) {
         await reportApplicationState(job, { status: "manual" });
