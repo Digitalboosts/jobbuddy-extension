@@ -141,6 +141,17 @@ async function waitForDetail(previousDescription, timeout = 5000) {
   return Boolean(text(document, DETAIL_DESCRIPTION_SELECTORS));
 }
 
+// Whether the open job (detail pane or viewjob) applies off-site: Indeed shows "Apply on company
+// site" / "Apply on employer site" for these. The bot can't drive an external form, so such jobs
+// are dropped at collection time (never surfaced to apply to). "Update resume to apply" is NOT
+// external — it's an Indeed-side onboarding gate the bot can clear — so it's deliberately excluded.
+function detailApplyIsExternal(scope) {
+  const root = scope || document;
+  return [...root.querySelectorAll("button, a[role=button], a")].some(
+    (b) => isVisible(b) && /apply on (the )?(company|employer)('s)? (site|website)/i.test(buttonLabel(b))
+  );
+}
+
 // Read one Indeed card. Card-level fields (title/company/location/salary) are always available;
 // the full description is a best-effort read of the detail pane and never fatal.
 async function collectIndeedCard(card, search, page, configuredExperienceYears, delayMs) {
@@ -164,6 +175,7 @@ async function collectIndeedCard(card, search, page, configuredExperienceYears, 
   // description is still returned (collection_status "partial") so the run doesn't stall.
   let description = "";
   let header = "";
+  let externalApply = false;
   try {
     const clickTarget =
       card.querySelector("h2.jobTitle a, a.jcs-JobTitle, [id^='jobTitle-']") || card;
@@ -173,6 +185,9 @@ async function collectIndeedCard(card, search, page, configuredExperienceYears, 
     await sleep(delayMs);
     await waitForDetail(before, 8000);
     const detail = detailPane();
+    // "Apply on company site" jobs apply off-site — flag them so collect() drops them. The detail
+    // pane's apply action sits outside the description wrapper, so check it and the document.
+    externalApply = detailApplyIsExternal(detail) || detailApplyIsExternal(document);
     // The pane's title can render before its description body, so poll briefly (and fall back to a
     // document-wide read) rather than settling for an empty description — fewer "partial" jobs.
     const readDescription = () =>
@@ -214,6 +229,7 @@ async function collectIndeedCard(card, search, page, configuredExperienceYears, 
     experience_mentions: extractExperienceMentions(description),
     configured_experience_years: configuredExperienceYears,
     easily_apply: easilyApply,
+    external_apply: externalApply,
     collection_status: description ? "collected" : "partial",
     match: {
       job_id: id,
@@ -352,6 +368,12 @@ async function collect(config) {
         try {
           const collected = await collectIndeedCard(card, search, page, config.configuredExperienceYears, config.delayMs || 1500);
           if (!collected) continue;
+          // "Apply on company site" jobs apply off-site — the bot can't drive them, so don't bring
+          // them in at all (they never reach the dashboard or the apply queue).
+          if (collected.external_apply) {
+            console.log("[JobCollector] skipping an off-site ('Apply on company site') Indeed job", cardId);
+            continue;
+          }
           if (seen.has(String(collected.job_id))) continue;
           const posting = postingKey(collected);
           if (posting && postings.has(posting)) {

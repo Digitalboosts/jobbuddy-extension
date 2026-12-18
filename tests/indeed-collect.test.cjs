@@ -45,6 +45,12 @@ function harness(jobs, { href = 'https://in.indeed.com/jobs?q=Developer&l=India'
       document.querySelector('[data-testid="jobsearch-JobInfoHeader-title"]').textContent = job.title;
       document.querySelector('#jobDescriptionText').textContent =
         `${job.company} is hiring a ${job.title}. Requires 3+ years of experience building web applications.`;
+      // The detail pane's apply action (reused across clicks): an off-site job reads "Apply on
+      // company site", an Indeed-driven one reads "Apply now".
+      const pane = document.querySelector('#jobsearch-ViewjobPaneWrapper');
+      let apply = pane.querySelector('.test-apply-action');
+      if (!apply) { apply = document.createElement('button'); apply.className = 'test-apply-action'; pane.appendChild(apply); }
+      apply.textContent = job.companySite ? 'Apply on company site' : 'Apply now';
     });
   }
 
@@ -88,6 +94,24 @@ test('collects Indeed jobs in the LinkedIn job-object shape', async () => {
   assert.equal(collected[1].easily_apply, false);
   assert.equal(collected[0].job_criteria, '₹3,15,000 - ₹14,80,000 a year');
   assert.equal(collected[2].posted_age_hours, 2 * 168);
+});
+
+test('drops "Apply on company site" jobs so the bot never brings them in', async () => {
+  const mixed = [
+    { jk: 'd146c03b583f487c', title: 'React Developer', company: 'Acme', location: 'Remote', easilyApply: true },
+    { jk: '3bb30983b93608fc', title: 'Node Developer', company: 'Globex', location: 'Remote', companySite: true },
+    { jk: 'd5d84121f674af3e', title: 'Go Developer', company: 'Initech', location: 'Remote', easilyApply: true },
+  ];
+  const { updates, run } = harness(mixed);
+  const result = await run(`collect({ searches: [{ term: 'Developer', maxPages: 1, maxJobs: 25 }], delayMs: 1 })`);
+  assert.equal(result.ok, true);
+  // Only the two Indeed-driven jobs are collected; the off-site one is dropped entirely.
+  assert.equal(result.count, 2);
+  const collected = JSON.parse(JSON.stringify(updates.at(-1).jobs));
+  assert.deepEqual(collected.map(job => job.job_id), ['d146c03b583f487c', 'd5d84121f674af3e']);
+  assert.ok(!collected.some(job => job.company === 'Globex'), 'the company-site job must not be collected');
+  // The collected jobs carry the external_apply flag as false.
+  assert.ok(collected.every(job => job.external_apply === false));
 });
 
 test('navigates to the search page when not already on it, instead of collecting', async () => {
