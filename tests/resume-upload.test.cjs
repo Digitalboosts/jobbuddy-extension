@@ -65,6 +65,41 @@ test('rejects expired links and HTML login responses', async () => {
   }
 });
 
+test('fetchTailoredResumeFile downloads a signed tailored URL directly, without the bearer token', async () => {
+  const signed = 'https://storage.example/tailored/abc.pdf?sig=x%2By';
+  let calls = 0;
+  const run = background(async (url, options) => {
+    calls++;
+    assert.equal(url, signed, 'should download the tailored file directly (no /resume/ list call)');
+    assert.equal(options.headers.Authorization, undefined, 'a cross-origin signed URL must not get the token');
+    return new Response('%PDF-1.7\ntailored', { headers: { 'Content-Type': 'application/pdf' } });
+  });
+  const file = await run(`fetchTailoredResumeFile(${JSON.stringify(signed)}, ${JSON.stringify(backend)})`);
+  assert.equal(calls, 1);
+  assert.equal(file.name, 'abc.pdf');
+  assert.equal(file.type, 'application/pdf');
+  assert.match(file.dataUrl, /^data:application\/pdf;base64,JVBER/);
+});
+
+test('fetchTailoredResumeFile keeps auth for a same-origin tailored path and names extension-less files', async () => {
+  const run = background(async (url, options) => {
+    assert.equal(url, 'http://api.example/media/tailored/42');
+    assert.equal(options.headers.Authorization, 'Bearer test-token');
+    return new Response('%PDF', { headers: { 'Content-Type': 'application/pdf' } });
+  });
+  const file = await run(`fetchTailoredResumeFile('/media/tailored/42', ${JSON.stringify(backend)})`);
+  assert.equal(file.name, 'tailored-resume.pdf');
+  assert.equal(file.type, 'application/pdf');
+});
+
+test('fetchTailoredResumeFile rejects an expired signed link (so the caller can fall back)', async () => {
+  const run = background(async () => new Response('', { status: 403 }));
+  await assert.rejects(
+    run(`fetchTailoredResumeFile('https://storage.example/tailored/abc.pdf', ${JSON.stringify(backend)})`),
+    /download failed/
+  );
+});
+
 function content(response) {
   const context = vm.createContext({
     console: { log() {} }, location: { href: 'https://www.linkedin.com/jobs/view/1/' },

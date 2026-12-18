@@ -288,6 +288,9 @@ async function startManualApplication(message) {
     const profile = message.profile || {};
     await chrome.storage.local.set({ applicationQueue: { active: false, pending: [] }, applicationCancelled: false,
       applicationProfile: profile, applicationBackend: message.backend || {}, applicationAnswers: {},
+      // The resume tailored to this job, if the frontend tailored one — the apply form's resume step
+      // uploads this in place of the default resume. Empty string means "use the default resume".
+      applicationTailoredResumeUrl: typeof message.tailoredResumeUrl === "string" ? message.tailoredResumeUrl : "",
       // Per-run "let the bot press Submit" choice, passed through as a tri-state (true/false/undefined).
       // Each content adapter applies its own default when it is absent: LinkedIn submits unless this is
       // explicitly false; Indeed only submits when it is explicitly true.
@@ -598,6 +601,33 @@ function latestUploadedResumeUrl(data) {
   return entries[0].url;
 }
 
+// Download a resume document (uploaded or tailored) and return it as { name, type, dataUrl }.
+// `reference` may be a path relative to the API, a same-origin URL, or a signed storage URL.
+async function downloadResumeDocument(reference, baseUrl, backend = {}, defaultBaseName = "jobpilot-resume") {
+  const url = new URL(reference, baseUrl);
+  if (!["http:", "https:"].includes(url.protocol)) throw new Error("Resume URL is not a valid HTTP(S) URL.");
+  // Storage/signed URLs must not receive the JobPilot account's bearer token.
+  const headers = url.origin === new URL(baseUrl).origin ? authHeaders(backend) : {};
+  const fileResponse = await fetch(url.href, { headers, cache: "no-store" });
+  if (!fileResponse.ok) throw new Error(`Resume download failed (${fileResponse.status}).`);
+  const blob = await fileResponse.blob();
+  if (!blob.size) throw new Error("Resume file is empty.");
+  const contentType = (blob.type || "").split(";")[0].toLowerCase();
+  if (/html|json|text\/plain/.test(contentType)) throw new Error("The resume URL returned an error/login page instead of a document.");
+  const name = fileNameFromDisposition(fileResponse.headers.get("Content-Disposition") || "") ||
+    decodeURIComponent(url.pathname.split("/").pop() || "");
+  const extension = name.match(/\.(pdf|docx?)$/i)?.[1]?.toLowerCase();
+  const mimeTypes = { pdf: "application/pdf", doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" };
+  const type = (!contentType || contentType === "application/octet-stream") ? mimeTypes[extension] : contentType;
+  const inferredExtension = Object.keys(mimeTypes).find(key => mimeTypes[key] === type);
+  if (!inferredExtension) throw new Error("Resume must be a PDF, DOC or DOCX file.");
+  return {
+    name: extension ? name : `${defaultBaseName}.${inferredExtension}`,
+    type,
+    dataUrl: await blobToDataUrl(new Blob([blob], { type }))
+  };
+}
+
 async function fetchBackendResumeFile(backend = {}) {
   const apiUrl = joinApiUrl(backend, backend.resumeEndpoint || "/resume/");
   const response = await fetch(apiUrl, {
@@ -605,29 +635,14 @@ async function fetchBackendResumeFile(backend = {}) {
   });
   if (!response.ok) throw new Error(`Resume API request failed (${response.status}).`);
   const data = await response.json();
-  const reference = latestUploadedResumeUrl(data);
-  const url = new URL(reference, apiUrl);
-  if (!["http:", "https:"].includes(url.protocol)) throw new Error("Uploaded resume URL is not a valid HTTP(S) URL.");
-  // Storage/signed URLs must not receive the JobPilot account's bearer token.
-  const headers = url.origin === new URL(apiUrl).origin ? authHeaders(backend) : {};
-  const fileResponse = await fetch(url.href, { headers, cache: "no-store" });
-  if (!fileResponse.ok) throw new Error(`Uploaded resume download failed (${fileResponse.status}).`);
-  const blob = await fileResponse.blob();
-  if (!blob.size) throw new Error("Uploaded resume file is empty.");
-  const contentType = (blob.type || "").split(";")[0].toLowerCase();
-  if (/html|json|text\/plain/.test(contentType)) throw new Error("The uploaded resume URL returned an error/login page instead of a document.");
-  const name = fileNameFromDisposition(fileResponse.headers.get("Content-Disposition") || "") ||
-    decodeURIComponent(url.pathname.split("/").pop() || "");
-  const extension = name.match(/\.(pdf|docx?)$/i)?.[1]?.toLowerCase();
-  const mimeTypes = { pdf: "application/pdf", doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" };
-  const type = (!contentType || contentType === "application/octet-stream") ? mimeTypes[extension] : contentType;
-  const inferredExtension = Object.keys(mimeTypes).find(key => mimeTypes[key] === type);
-  if (!inferredExtension) throw new Error("Uploaded resume must be a PDF, DOC or DOCX file.");
-  return {
-    name: extension ? name : `jobpilot-resume.${inferredExtension}`,
-    type,
-    dataUrl: await blobToDataUrl(new Blob([blob], { type }))
-  };
+  return downloadResumeDocument(latestUploadedResumeUrl(data), apiUrl, backend);
+}
+
+// The resume tailored to this job (POST /resume/tailor/ returns a time-limited file_url). Used in
+// place of the default uploaded resume at the apply form's resume step.
+async function fetchTailoredResumeFile(fileUrl, backend = {}) {
+  const apiUrl = joinApiUrl(backend, backend.resumeEndpoint || "/resume/");
+  return downloadResumeDocument(fileUrl, apiUrl, backend, "tailored-resume");
 }
 
 async function captureTabScreenshot(tab) {
@@ -864,6 +879,7 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
         applicationProfile: {},
         applicationBackend: {},
         applicationAnswers: {},
+        applicationTailoredResumeUrl: "",
         applicationAllowSubmit: false
       });
       sendResponse({ ok: true });
@@ -951,7 +967,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse(result); return;
     }
     if (message.type === "GET_BACKEND_RESUME") {
-      const { applicationBackend = {} } = await chrome.storage.local.get("applicationBackend");
+      const { applicationBackend = {}, applicationTailoredResumeUrl = "" } =
+        await chrome.storage.local.get(["applicationBackend", "applicationTailoredResumeUrl"]);
+      // Prefer the resume tailored to this job. If its download fails (e.g. the signed URL expired),
+      // fall back to the default uploaded resume so the application can still proceed.
+      if (applicationTailoredResumeUrl) {
+        try {
+          const file = await fetchTailoredResumeFile(applicationTailoredResumeUrl, applicationBackend);
+          console.log("[JobCollector:bg] using the tailored resume for this job.");
+          sendResponse({ ok: true, file, tailored: true }); return;
+        } catch (error) {
+          console.warn("[JobCollector:bg] tailored resume download failed; using the default resume instead:", error.message);
+        }
+      }
       const file = await fetchBackendResumeFile(applicationBackend);
       sendResponse({ ok: true, file }); return;
     }
