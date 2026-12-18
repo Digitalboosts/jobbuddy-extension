@@ -39,6 +39,15 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
     [...document.querySelectorAll('button, a[role=button], a')]
       .filter((b) => /update resume to apply|continue with (this|my).*resume/i.test(b.textContent.trim()))
       .forEach((b) => b.addEventListener('click', advance));
+    // The last pre-review step's primary button reads "Review your application"; like Continue it
+    // advances, but a requiresConsent step only advances once its required checkbox is ticked.
+    const review = [...document.querySelectorAll('button')].find((b) => /^review your application$/i.test(b.textContent.trim()));
+    if (review && steps[index].advances !== false) {
+      review.addEventListener('click', () => {
+        if (steps[index].requiresConsent && !document.querySelector('input[type=checkbox][required]:checked')) return;
+        advance();
+      });
+    }
     // The real review step's Submit button is usually [data-testid=submit-application-button], but
     // some layouts drop the testid and the button only reads "Submit your application".
     const submit = document.querySelector('[data-testid="submit-application-button"]')
@@ -170,6 +179,49 @@ test('uses a pre-seeded answer without calling the backend', async () => {
   const result = await run();
   assert.equal(result.ok, true);
   assert.equal(result.status, 'submitted');
+});
+
+// The "Voluntary self identification" step (seen live at 86%): a required "Agree" consent to the
+// recruiting company's privacy notice, two OPTIONAL data-sharing toggles, and a primary button that
+// reads "Review your application" (not "Continue"). The bot must tick only the required consent and
+// advance — never enabling the sharing opt-ins.
+const SELF_ID = { requiresConsent: true, html:
+  '<h1>Voluntary self identification questions from the employer</h1>' +
+  '<p>…refer to the recruiting company’s privacy notice. *</p>' +
+  '<label><input type="checkbox" required/> Agree</label>' +
+  '<div><strong>Save my answers for pre-filling</strong><p>I consent to Indeed saving my self-identification answers…</p><input type="checkbox"/></div>' +
+  '<div><strong>Share these answers with Indeed</strong><p>I consent to sharing voluntary self-identification data…</p><input type="checkbox"/></div>' +
+  '<button type="button">Review your application</button>' };
+
+test('ticks the required "Agree" consent and advances past the self-identification step via "Review your application"', async () => {
+  const { states, run, raw } = harness([SELF_ID, REVIEW, SUCCESS], { allowSubmit: true });
+  const clicks = [];
+  raw('document').querySelectorAll('input[type=checkbox]').forEach((c) =>
+    c.addEventListener('click', () => clicks.push((c.closest('label, div')?.textContent || '').trim())));
+  const result = await run();
+  assert.equal(result.ok, true, 'should advance through self-id into review and submit, not hand back');
+  assert.equal(result.status, 'submitted');
+  assert.ok(states.includes('filling'));
+  // The required consent was ticked…
+  assert.ok(clicks.some((c) => /^Agree/.test(c)), 'should tick the required Agree consent');
+  // …but neither optional data-sharing opt-in was enabled.
+  assert.ok(!clicks.some((c) => /Save my answers|Share these answers/.test(c)), 'must not enable the sharing opt-ins');
+});
+
+test('does not enable a sharing opt-in even when no required consent is present', async () => {
+  // A step with only the optional sharing toggles (no required Agree) must leave them untouched.
+  const SHARING_ONLY = { html:
+    '<h1>Voluntary self identification</h1>' +
+    '<div><strong>Share these answers with Indeed</strong><input type="checkbox"/></div>' +
+    '<button type="button">Review your application</button>' };
+  const { run, raw } = harness([SHARING_ONLY, REVIEW, SUCCESS], { allowSubmit: true });
+  const clicks = [];
+  raw('document').querySelectorAll('input[type=checkbox]').forEach((c) =>
+    c.addEventListener('click', () => clicks.push('toggled')));
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'submitted');
+  assert.deepEqual(clicks, [], 'no checkbox should be toggled');
 });
 
 // --- dismissInterstitials safety: it must never click the apply wizard's own controls ----------

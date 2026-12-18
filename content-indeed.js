@@ -477,14 +477,19 @@ const isVisible = (el) => {
 const buttonLabel = (el) =>
   compact(`${el?.innerText || el?.textContent || ""} ${el?.getAttribute?.("aria-label") || ""}`);
 
-// The step's primary "Continue" button. Its data-testid is hashed per job, so match on text; never
-// return the exit ("Save and …") or feedback buttons.
+// The step's primary advance button. Its data-testid is hashed per job, so match on text. Besides
+// "Continue", the last pre-review step's button reads "Review your application" (it advances to the
+// review step), so treat that as an advance too. Never return the exit ("Save and …"), the review
+// step's own "Submit your application", or feedback buttons.
 function continueButton() {
   const stable = document.querySelector('[data-testid="continue-button"]');
   if (stable && isVisible(stable)) return stable;
   return (
     [...document.querySelectorAll("button")].find(
-      (b) => isVisible(b) && /^continue\b/i.test(buttonLabel(b)) && !/save and|report an issue/i.test(buttonLabel(b))
+      (b) =>
+        isVisible(b) &&
+        /^(continue|review your application|review application)\b/i.test(buttonLabel(b)) &&
+        !/save and|report an issue/i.test(buttonLabel(b))
     ) || null
   );
 }
@@ -807,6 +812,32 @@ async function handleResumeStep() {
   return false;
 }
 
+// Tick a REQUIRED consent checkbox so a step can advance — e.g. the "Voluntary self identification"
+// step's "Agree" to the recruiting company's privacy notice, which is the consent inherent to
+// applying at all (the step won't advance without it). It NEVER enables the optional data-sharing
+// opt-ins on that step ("Save my answers for pre-filling", "Share these answers with Indeed") —
+// those stay at their default (off), so the user's data isn't shared beyond this one application.
+function agreeToRequiredConsents() {
+  let ticked = 0;
+  for (const box of document.querySelectorAll('input[type="checkbox"]')) {
+    if (!isVisible(box) || box.checked || box.disabled) continue;
+    const label = compact(
+      `${fieldLabel(box)} ${box.closest("label, li, fieldset, [role=group]")?.innerText || ""} ${box.getAttribute("aria-label") || ""}`
+    );
+    // Never enable optional sharing/marketing opt-ins, however a layout marks them.
+    if (/save my answers|share these answers|for pre-?filling|marketing|promotional|newsletter/i.test(label)) continue;
+    const required = box.required || box.getAttribute("aria-required") === "true";
+    // A short agreement label ("Agree", "I agree", "I accept the terms") — short, so it can't match
+    // the long descriptive text of a sharing opt-in.
+    const shortAgreement = label.length <= 80 && /\b(i\s+)?(agree|accept|acknowledge|consent)\b|privacy notice|privacy policy|terms/i.test(label);
+    if (!required && !shortAgreement) continue;
+    box.scrollIntoView?.({ block: "center" });
+    box.click();
+    ticked += 1;
+  }
+  return ticked;
+}
+
 // Walk the smartapply wizard: advance pre-filled steps with Continue, choose/upload the resume,
 // answer screening questions from the backend answer-bank, stop (handing back to the user) on a
 // step it still can't complete, and submit only on the review step (when enabled).
@@ -856,9 +887,11 @@ async function runSmartApplyWizard(payload, allowSubmit) {
       await reportApplicationState(job, { status: "manual" });
       return { ok: false, status: "manual", needsUser: true, reason: "This Indeed step has no Continue button the bot recognises. Please finish it on Indeed." };
     }
-    // Choose/upload a resume if this is the resume step, then fill any unanswered questions.
+    // Choose/upload a resume if this is the resume step, tick any required consent (e.g. the
+    // self-identification step's "Agree"), then fill any unanswered questions.
     await reportApplicationState(job, { status: "filling" });
     await handleResumeStep();
+    agreeToRequiredConsents();
     await answerStepQuestions(payload);
     const before = stepSignature();
     next.scrollIntoView?.({ block: "center" });
