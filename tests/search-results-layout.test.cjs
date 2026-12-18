@@ -6,7 +6,7 @@ const { JSDOM } = require('jsdom');
 
 // LinkedIn's /jobs/search-results/ layout: generated class names, no data-job-id and no
 // .jobs-search__job-details--container. Cards are found from the job links alone.
-function harness(jobs) {
+function harness(jobs, { descriptionDelay = 0 } = {}) {
   const dom = new JSDOM(`<main><div class="x1"><div class="x2">${jobs.map(job =>
     `<div class="c9"><div class="c8"><a href="https://www.linkedin.com/jobs/view/${job.id}/?trk=x"><p>${job.title}</p></a>
       <p>${job.company}</p><button aria-label="Dismiss ${job.title} job">x</button></div></div>`).join('')}</div>
@@ -30,7 +30,13 @@ function harness(jobs) {
       event.preventDefault();
       context.location.href = `https://www.linkedin.com/jobs/search-results/?keywords=Developer&currentJobId=${job.id}`;
       document.querySelector('h1').textContent = job.title;
-      document.querySelector('.d3').textContent = `We are hiring a ${job.title} with 3+ years of experience building web applications at scale.`;
+      // Real LinkedIn fills the title/URL first and the description body a beat later; descriptionDelay
+      // models that lag so the "wait for the description" path can be exercised.
+      const fillDescription = () => {
+        document.querySelector('.d3').textContent = `We are hiring a ${job.title} with 3+ years of experience building web applications at scale.`;
+      };
+      if (descriptionDelay) setTimeout(fillDescription, descriptionDelay);
+      else fillDescription();
       document.querySelector('.d4').href = `https://www.linkedin.com/jobs/view/${job.id}/apply/?openSDUIApplyFlow=true`;
     });
   }
@@ -63,6 +69,19 @@ test('collects jobs from the search-results layout and never clicks Dismiss', as
   assert.match(collected[1].description, /Backend Developer with 3\+ years/);
   assert.equal(collected[1].collection_status, 'collected');
   assert.deepEqual(dismissed, []);
+});
+
+test('waits for a late-rendering description instead of marking the job partial', async () => {
+  // The detail URL/title appear on click but the description body lands ~1.2s later; the collector
+  // must poll for it rather than reading an empty description and settling for "partial".
+  const { updates, run } = harness(jobs, { descriptionDelay: 1200 });
+  const result = await run(`collect({ searches: [{ term: 'Developer', maxPages: 1, maxJobs: 25 }], delayMs: 1 })`);
+  assert.equal(result.ok, true);
+  const collected = JSON.parse(JSON.stringify(updates.at(-1).jobs));
+  for (const job of collected) {
+    assert.match(job.description, /with 3\+ years/);
+    assert.equal(job.collection_status, 'collected');
+  }
 });
 
 // Markup as LinkedIn served it on 2026-12-07: no job links in the list, the ID only in

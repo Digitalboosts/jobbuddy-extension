@@ -171,9 +171,17 @@ async function collectIndeedCard(card, search, page, configuredExperienceYears, 
     card.scrollIntoView({ block: "center" });
     clickTarget.click();
     await sleep(delayMs);
-    await waitForDetail(before, 5000);
+    await waitForDetail(before, 8000);
     const detail = detailPane();
-    description = text(detail, DETAIL_DESCRIPTION_SELECTORS);
+    // The pane's title can render before its description body, so poll briefly (and fall back to a
+    // document-wide read) rather than settling for an empty description — fewer "partial" jobs.
+    const readDescription = () =>
+      text(detail, DETAIL_DESCRIPTION_SELECTORS) || text(document, DETAIL_DESCRIPTION_SELECTORS);
+    description = readDescription();
+    for (let waited = 0; !description && !stopRequested && waited < 3000; waited += 250) {
+      await sleep(250);
+      description = readDescription();
+    }
     header = text(detail, [
       "[data-testid='jobsearch-JobInfoHeader-title']",
       "[data-testid='vj-job-title']",

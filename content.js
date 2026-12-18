@@ -249,7 +249,7 @@ async function collectCard(card, search, page, configuredExperienceYears, delayM
   card.scrollIntoView({ block: "center" });
   cardClickTarget(card).click();
   await sleep(delayMs);
-  if (!await waitForDetail(id, card, 5000)) throw new Error("The job's details did not open.");
+  if (!await waitForDetail(id, card, 7000)) throw new Error("The job's details did not open.");
   const detail = detailPane() || document;
   if (appliedInDetail(detail) || externalApplyOnly(detail)) return null;
   const lines = cardLines(card);
@@ -260,8 +260,16 @@ async function collectCard(card, search, page, configuredExperienceYears, delayM
   const jobLocation = text(detail, [".job-details-jobs-unified-top-card__primary-description-container", ".jobs-unified-top-card__bullet"]) ||
     (lines.length > 3 ? lines[2] : "");
   const posted = [...detail.querySelectorAll("span, time")].map(e => e.innerText?.trim()).find(t => /(?:minute|hour|day|week|month)s? ago|just now/i.test(t || "")) || "";
-  const description = text(detail, ["#job-details", ".jobs-description__content", ".jobs-box__html-content", "[data-testid='expandable-text-box']"]) ||
+  // detailShowsJob() flips true once the title/header renders, but the description body lands a beat
+  // later — so don't settle for an empty first read; poll briefly so fewer jobs come back "partial".
+  const readDescription = () =>
+    text(detail, ["#job-details", ".jobs-description__content", ".jobs-box__html-content", "[data-testid='expandable-text-box']"]) ||
     aboutTheJobText(detail);
+  let description = readDescription();
+  for (let waited = 0; !description && !stopRequested && waited < 3000; waited += 250) {
+    await sleep(250);
+    description = readDescription();
+  }
   const criteria = text(detail, [".job-details-jobs-unified-top-card__job-insight", ".jobs-unified-top-card__job-insight"]);
   const hiringTeam = text(detail, [".hirer-card__hirer-information", ".jobs-poster"]);
   const aboutCompany = text(detail, [".jobs-company__box", ".jobs-company"]);
