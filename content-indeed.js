@@ -857,27 +857,99 @@ async function runSmartApplyWizard(payload, allowSubmit) {
   return { ok: false, status: "manual", needsUser: true, reason: "Indeed's application had more steps than expected; please finish it on Indeed." };
 }
 
+// ---- Indeed "rich profile" onboarding (indeed.com/onboarding/...) --------------------------
+// Some jobs gate the application behind Indeed's profile onboarding: the viewjob Apply button reads
+// "Update resume to apply", and clicking it opens /onboarding/rich-profile-… The one step we can
+// clear deterministically is the resume confirm ("Is this your current resume?" → "Continue with
+// this resume"); from there the flow continues (often straight into smartapply). We never click
+// "Upload new resume" (needs a file) or "Continue to company site" (leaves Indeed), and any other
+// onboarding step that needs the member's own input is handed back — nothing is guessed.
+const onRichProfileOnboarding = () => {
+  const url = new URL(location.href);
+  return /(^|\.)indeed\.com$/i.test(url.hostname) && /\/onboarding\//i.test(url.pathname);
+};
+
+// The "Continue with this resume" button on the resume-confirm onboarding step. Explicitly excludes
+// "Continue to company site" (off-site) and "Upload new resume" (needs a file upload).
+function onboardingResumeContinueButton() {
+  return (
+    [...document.querySelectorAll("button, a[role=button]")].find(
+      (b) =>
+        isVisible(b) &&
+        /continue with (this|my)\b.*\bresume/i.test(buttonLabel(b)) &&
+        !/company site|employer site|upload/i.test(buttonLabel(b))
+    ) || null
+  );
+}
+
+// The "Update resume to apply" action on a viewjob page — the entry point into the rich-profile
+// onboarding above (an <a> link or a <button>, depending on the layout).
+const updateResumeToApplyButton = () =>
+  [...document.querySelectorAll("button, a[role=button], a")].find(
+    (b) => isVisible(b) && /update resume to apply/i.test(buttonLabel(b))
+  ) || null;
+
+// Drive Indeed's rich-profile onboarding: clear the resume-confirm step and let the flow continue.
+// Any other onboarding step needs the member's own input, so it's handed back.
+async function runRichProfileOnboarding(payload) {
+  const job = payload?.job || {};
+  const allowSubmit = INDEED_ALLOW_SUBMIT || payload?.allowSubmit === true;
+  await reportApplicationState(job, { status: "filling" });
+  // The page is already loaded (background only resumes once it's ready), but React can paint the
+  // button a beat late — wait briefly for the resume-confirm control before deciding.
+  if (await waitFor(onboardingResumeContinueButton, 3000)) {
+    const confirm = onboardingResumeContinueButton();
+    confirm.scrollIntoView?.({ block: "center" });
+    confirm.click();
+    // Continuing usually lands on smartapply (pick the wizard up right away if it's in-page); it may
+    // instead advance to another onboarding step, which resumes after the navigation.
+    if (await waitFor(() => onSmartApply() || onRichProfileOnboarding(), 8000)) {
+      if (onSmartApply()) return runSmartApplyWizard(payload, allowSubmit);
+    }
+    return { ok: true, status: "opening", navigating: true };
+  }
+  await reportApplicationState(job, { status: "manual" });
+  return {
+    ok: false, status: "manual", needsUser: true,
+    reason: "This Indeed job needs you to finish your Indeed profile/resume before applying. Complete that step on Indeed and it'll continue.",
+  };
+}
+
 async function runIndeedApply(payload) {
   const job = payload?.job || {};
   const allowSubmit = INDEED_ALLOW_SUBMIT || payload?.allowSubmit === true;
 
-  // On smartapply: drive the wizard. On a viewjob page: click Apply to start it; the flow then
-  // resumes on smartapply after the navigation.
+  // On smartapply: drive the wizard. In rich-profile onboarding: clear the resume-confirm step. On a
+  // viewjob page: click Apply (or "Update resume to apply") to start it; the flow then resumes after
+  // each navigation.
   if (onSmartApply()) return runSmartApplyWizard(payload, allowSubmit);
+  if (onRichProfileOnboarding()) return runRichProfileOnboarding(payload);
 
   const applyButton = viewjobApplyButton();
   if (!applyButton) {
-    // Some Indeed jobs show a non-standard apply action the bot can't drive end-to-end:
-    // "Update resume to apply" (needs an Indeed resume first) or "Apply on company site"
-    // (leaves Indeed entirely). Name the specific case so the user knows it isn't a crash.
-    const nonStandard = [...document.querySelectorAll("button, a[role=button], a")].find(
-      (b) => isVisible(b) && /update resume to apply|apply on (the )?(company|employer)/i.test(buttonLabel(b))
+    // "Update resume to apply" starts Indeed's rich-profile onboarding, which the bot can drive
+    // through the resume-confirm step — click it to enter the flow rather than handing back.
+    const updateResume = updateResumeToApplyButton();
+    if (updateResume) {
+      await reportApplicationState(job, { status: "opening" });
+      updateResume.scrollIntoView?.({ block: "center" });
+      updateResume.click();
+      if (await waitFor(() => onRichProfileOnboarding() || onSmartApply(), 8000)) {
+        if (onSmartApply()) return runSmartApplyWizard(payload, allowSubmit);
+        if (onRichProfileOnboarding()) return runRichProfileOnboarding(payload);
+      }
+      return { ok: true, status: "opening", navigating: true };
+    }
+    // "Apply on company site" / "Apply on employer site" truly leaves Indeed — the bot can't drive
+    // an off-site form, so name the case and hand it back.
+    const offSite = [...document.querySelectorAll("button, a[role=button], a")].find(
+      (b) => isVisible(b) && /apply on (the )?(company|employer)/i.test(buttonLabel(b))
     );
     return {
       ok: false, status: "manual", needsUser: true,
-      reason: nonStandard
-        ? "This Indeed job can't be auto-applied — it applies on the company site or needs an Indeed resume first (\"" +
-          buttonLabel(nonStandard).trim() + "\"). Open it and apply manually."
+      reason: offSite
+        ? "This Indeed job applies on the company site (\"" + buttonLabel(offSite).trim() +
+          "\") — the bot can't drive an off-site form. Open it and apply manually."
         : "Couldn't find Indeed's Apply button on this job — it may apply on the company site, or the layout changed.",
     };
   }
@@ -899,6 +971,10 @@ const ContentAdapter = {
   pageJobId: () => {
     const fromUrl = indeedJobIdFrom(location.href);
     if (fromUrl) return fromUrl;
+    // Rich-profile onboarding carries the originating job as ?fromjk=<id> (indeedJobIdFrom only
+    // reads jk=/vjk=), so background can still match the apply tab to the job here.
+    const fromjk = new URL(location.href).searchParams.get("fromjk");
+    if (fromjk) return fromjk;
     if (onSmartApply()) {
       for (const el of document.querySelectorAll("a[href*='jk='], form[action*='jk='], [data-jk]")) {
         const id = el.getAttribute("data-jk") || indeedJobIdFrom(el.getAttribute("href") || el.getAttribute("action") || "");

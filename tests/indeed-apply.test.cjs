@@ -16,7 +16,13 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
   dom.window.HTMLElement.prototype.scrollIntoView = () => {};
   Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
 
+  // A step may carry its own href (e.g. a viewjob page, an /onboarding step, then smartapply), so
+  // the harness updates location on navigation — the content script reads location.href to tell
+  // which flow it's in. location is a shared object the vm context also sees by reference.
+  const loc = { href };
+
   let index = 0;
+  const advance = () => { index += 1; render(); };
   const paint = (html) => {
     document.querySelector('main').innerHTML = html;
     // A "continue" step advances on Continue; a "question" step blocks (validation) unless its
@@ -25,16 +31,22 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
     if (cont && steps[index].advances !== false) {
       cont.addEventListener('click', () => {
         if (steps[index].requiresRadio && !document.querySelector('input[type=radio]:checked')) return;
-        index += 1; render();
+        advance();
       });
     }
+    // The viewjob "Update resume to apply" action and the onboarding "Continue with this resume"
+    // button both advance to the next step (modelling Indeed's navigation into/through onboarding).
+    [...document.querySelectorAll('button, a[role=button], a')]
+      .filter((b) => /update resume to apply|continue with (this|my).*resume/i.test(b.textContent.trim()))
+      .forEach((b) => b.addEventListener('click', advance));
     // The real review step's Submit button is usually [data-testid=submit-application-button], but
     // some layouts drop the testid and the button only reads "Submit your application".
     const submit = document.querySelector('[data-testid="submit-application-button"]')
       || [...document.querySelectorAll('button')].find((b) => /^submit\b.*\bapplication\b/i.test(b.textContent.trim()));
-    if (submit) submit.addEventListener('click', () => { index += 1; render(); });
+    if (submit) submit.addEventListener('click', advance);
   };
   const render = () => {
+    if (steps[index].href) loc.href = steps[index].href;
     // appearsAfter models the iframe-heavy review module that renders its primary button late: the
     // step shows a spinner first, then paints its real content after the given delay (ms).
     if (steps[index].appearsAfter) {
@@ -50,7 +62,7 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
   const context = vm.createContext({
     console: { log() {}, warn() {}, error() {} }, URL, document, window: dom.window, setTimeout, clearTimeout,
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
-    location: { href },
+    location: loc,
     chrome: { runtime: {
       sendMessage: async (message) => {
         if (message.type === 'APPLICATION_STATE') { states.push(message.state.status); return undefined; }
@@ -210,15 +222,62 @@ test('selects the first resume on a resume step with none pre-selected, then adv
 // On a viewjob page (not smartapply), some jobs show an apply action the bot can't drive
 // end-to-end. It must hand back with a clear, specific reason — not a silent/misleading failure.
 const VIEWJOB = 'https://www.indeed.com/viewjob?jk=d146c03b583f487c';
+const ONBOARDING = 'https://www.indeed.com/onboarding/rich-profile-relevant-experience?fromjk=d146c03b583f487c';
+const SMARTAPPLY = 'https://smartapply.indeed.com/beta/indeedapply/applyform?jk=d146c03b583f487c';
 
-test('names the case for an "Update resume to apply" job instead of a vague failure', async () => {
-  const UPDATE_RESUME = { html: '<h2>React Front-End Engineer</h2><button type="button">Update resume to apply</button>' };
-  const { run } = harness([UPDATE_RESUME], { href: VIEWJOB });
+// "Update resume to apply" is the entry into Indeed's rich-profile onboarding; the resume-confirm
+// step ("Is this your current resume?") is the one onboarding step the bot can clear on its own.
+const UPDATE_RESUME_VIEWJOB = {
+  href: VIEWJOB,
+  html: '<h2>Front-end Developer</h2><a role="button" href="/onboarding/rich-profile">Update resume to apply</a>',
+};
+const ONBOARDING_RESUME = {
+  href: ONBOARDING,
+  html: '<h1>Is this your current resume?</h1>' +
+    '<button type="button">Upload new resume</button>' +
+    '<a role="button" href="https://acme.example">Continue to company site</a>' +
+    '<button type="button">Continue with this resume</button>',
+};
+
+test('an "Update resume to apply" job enters onboarding, clears the resume step, and continues into smartapply', async () => {
+  const { states, run } = harness(
+    [UPDATE_RESUME_VIEWJOB, ONBOARDING_RESUME, { href: SMARTAPPLY, ...CONTACT }, REVIEW, SUCCESS],
+    { allowSubmit: true, href: VIEWJOB });
+  const result = await run();
+  assert.equal(result.ok, true, 'should drive through onboarding into smartapply, not hand back');
+  assert.equal(result.status, 'submitted');
+  // It never stopped as a "can't be auto-applied" manual hand-back.
+  assert.ok(!states.includes('manual'), 'should not hand the job back as manual');
+});
+
+test('clicks "Continue with this resume" on the onboarding resume step, never "Continue to company site"', async () => {
+  const clicked = [];
+  const { run, raw } = harness([ONBOARDING_RESUME, { href: SMARTAPPLY, ...CONTACT }, REVIEW, SUCCESS], {
+    allowSubmit: true, href: ONBOARDING,
+  });
+  raw('document').querySelectorAll('button, a[role=button]').forEach((b) =>
+    b.addEventListener('click', () => clicked.push(b.textContent.trim())));
+  await run();
+  assert.ok(clicked.includes('Continue with this resume'));
+  assert.ok(!clicked.includes('Continue to company site'), 'must not click the off-site button');
+  assert.ok(!clicked.includes('Upload new resume'), 'must not click the upload button');
+});
+
+test('hands back an onboarding step that needs the member\'s own input (nothing guessed)', async () => {
+  const ONBOARDING_EXPERIENCE = {
+    href: ONBOARDING,
+    html: '<h1>Add your relevant work experience</h1><input type="text"/><button type="button">Continue</button>',
+  };
+  const { run } = harness([ONBOARDING_EXPERIENCE], { href: ONBOARDING });
   const result = await run();
   assert.equal(result.ok, false);
   assert.equal(result.needsUser, true);
-  assert.match(result.reason, /can't be auto-applied/);
-  assert.match(result.reason, /Update resume to apply/);
+  assert.match(result.reason, /Indeed profile|finish your Indeed/i);
+});
+
+test('pageJobId reads the job key from the fromjk param on an onboarding page', () => {
+  const { raw } = harness([ONBOARDING_RESUME], { href: ONBOARDING });
+  assert.equal(raw('ContentAdapter.pageJobId()'), 'd146c03b583f487c');
 });
 
 test('names the case for an "Apply on company site" job', async () => {
@@ -226,7 +285,7 @@ test('names the case for an "Apply on company site" job', async () => {
   const { run } = harness([COMPANY_SITE], { href: VIEWJOB });
   const result = await run();
   assert.equal(result.ok, false);
-  assert.match(result.reason, /company site|Indeed resume/);
+  assert.match(result.reason, /company site/);
 });
 
 test('falls back to a generic reason when no apply action is recognised at all', async () => {
