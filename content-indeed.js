@@ -754,6 +754,10 @@ async function answerStepQuestions(payload) {
 // ---- Indeed apply: resume step (choose an existing resume, or upload the backend one) ----------
 const RESUME_LABEL = /\b(resume|cv|curriculum\s*vitae)\b/i;
 const NOT_RESUME = /cover[\s_-]*letter|certificate|portfolio|photo|transcript/i;
+// The control that reveals the hidden file input when a resume is already on file, so a different
+// (here: tailored) resume can be uploaded in its place.
+const USE_DIFFERENT_RESUME =
+  /use (a )?different (resume|cv)|upload (a )?(new|different|another) (resume|cv)|replace (resume|cv)|change (resume|cv)/i;
 
 function dataUrlToFile(file) {
   if (!file?.dataUrl) return null;
@@ -775,11 +779,61 @@ function setFileInput(input, file) {
   return true;
 }
 
+// A resume file input, even when it's visually hidden behind a styled button. Identified by its
+// resume-related context. `onlyEmpty` skips an input that already has a file attached.
+function findResumeFileInput(onlyEmpty = false) {
+  return [...document.querySelectorAll('input[type="file"]')].find((input) => {
+    const context = `${input.getAttribute("name") || ""} ${input.getAttribute("aria-label") || ""} ${compact(input.closest("fieldset, section, form, div")?.innerText || "")}`;
+    if (!RESUME_LABEL.test(context) || NOT_RESUME.test(context)) return false;
+    return !onlyEmpty || !(input.files && input.files.length);
+  });
+}
+
+// Upload `file` to the resume step, replacing whatever resume is already selected. When Indeed shows
+// an existing resume and no upload input, click "Use a different resume" first to reveal one. Returns
+// true once the file is attached.
+async function replaceResumeWithUpload(file) {
+  let input = findResumeFileInput();
+  if (!input) {
+    const trigger = [...document.querySelectorAll('button, a, [role="button"]')].find(
+      (el) => isVisible(el) && USE_DIFFERENT_RESUME.test(buttonLabel(el))
+    );
+    if (trigger) {
+      console.log('[JobCollector] Indeed: clicking "Use a different resume" to upload the tailored one.');
+      trigger.click();
+      await waitFor(() => Boolean(findResumeFileInput()), 4000);
+      input = findResumeFileInput();
+    }
+  }
+  if (!input || !setFileInput(input, file)) return false;
+  // Indeed re-renders the resume card after processing the file; give it a moment before Continue.
+  await sleep(800);
+  return true;
+}
+
 // The smartapply resume step is usually a chooser of the member's uploaded resumes, often with one
-// already selected (then we just pass through). If none is selected, pick the first (most recent);
-// if the step only offers an upload and nothing is attached, upload the backend resume. Returns
-// true when it selected/uploaded one, so the walker treats the step as answered.
+// already selected. When this job has a tailored resume, upload it in place of that selection; this
+// is the whole point of tailoring, so it overrides even an already-selected resume. Otherwise keep
+// Indeed's selection, or — if none is selected — pick the first, or upload the default backend
+// resume when only an upload is offered. Returns true when it selected/uploaded one.
 async function handleResumeStep() {
+  let backendResume = null;
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "GET_BACKEND_RESUME" });
+    if (response?.ok && response.file?.dataUrl) backendResume = response;
+    else if (response && !response.ok)
+      console.warn("[JobCollector] Indeed: backend resume unavailable.", response.error || "");
+  } catch (e) {
+    console.warn("[JobCollector] Indeed: could not fetch the backend resume:", e.message);
+  }
+
+  // A resume tailored to THIS job must replace Indeed's stored resume, even when one is selected.
+  if (backendResume?.tailored && (await replaceResumeWithUpload(backendResume.file))) {
+    console.log("[JobCollector] Indeed: uploaded the tailored resume for this job.");
+    return true;
+  }
+
+  // No tailored resume (or its upload failed): keep Indeed's selection, or pick one if none is.
   const radios = [...document.querySelectorAll('input[type="radio"]')].filter(isVisible);
   if (radios.length && !radios.some((r) => r.checked)) {
     const resumeOptions = radios.filter((r) => RESUME_LABEL.test(groupLabel(r) || ""));
@@ -790,25 +844,15 @@ async function handleResumeStep() {
       return true;
     }
   }
-  // A resume file input is often visually hidden behind a styled button, so don't require it to be
-  // visible — identify it by its resume-related context and only when nothing is attached yet.
-  const fileInput = [...document.querySelectorAll('input[type="file"]')].find((input) => {
-    const context = `${input.getAttribute("name") || ""} ${input.getAttribute("aria-label") || ""} ${compact(input.closest("fieldset, section, form, div")?.innerText || "")}`;
-    return RESUME_LABEL.test(context) && !NOT_RESUME.test(context) && !(input.files && input.files.length);
-  });
-  if (fileInput) {
-    try {
-      const response = await chrome.runtime.sendMessage({ type: "GET_BACKEND_RESUME" });
-      if (response?.ok && response.file?.dataUrl && setFileInput(fileInput, response.file)) {
-        console.log("[JobCollector] Indeed: uploaded the backend resume.");
-        await sleep(400);
-        return true;
-      }
-      console.warn("[JobCollector] Indeed: no backend resume to upload.", response?.error || "");
-    } catch (e) {
-      console.warn("[JobCollector] Indeed resume upload failed:", e.message);
-    }
+  // Only an upload is offered and nothing is attached yet: upload the default backend resume.
+  const emptyInput = findResumeFileInput(true);
+  if (emptyInput && backendResume && setFileInput(emptyInput, backendResume.file)) {
+    console.log("[JobCollector] Indeed: uploaded the backend resume.");
+    await sleep(400);
+    return true;
   }
+  if (emptyInput && !backendResume)
+    console.warn("[JobCollector] Indeed: no backend resume to upload for the resume step.");
   return false;
 }
 

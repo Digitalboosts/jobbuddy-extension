@@ -9,7 +9,7 @@ const { JSDOM } = require('jsdom');
 // "Continue" button (its data-testid is hashed per job, so matched by text), the review step has a
 // stable [data-testid="submit-application-button"], and success shows an <h1> "Your application
 // has been submitted!". This harness models that SPA: clicking Continue/Submit swaps the step.
-function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed.com/beta/indeedapply/applyform?jk=d146c03b583f487c', answer, answers, profile } = {}) {
+function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed.com/beta/indeedapply/applyform?jk=d146c03b583f487c', answer, answers, profile, backendResume } = {}) {
   const dom = new JSDOM('<main></main>');
   const { document } = dom.window;
   dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 10, height: 10 });
@@ -76,6 +76,7 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
       sendMessage: async (message) => {
         if (message.type === 'APPLICATION_STATE') { states.push(message.state.status); return undefined; }
         if (message.type === 'ANSWER_APPLICATION_QUESTIONS') return answer;
+        if (message.type === 'GET_BACKEND_RESUME') return backendResume;
         return undefined;
       },
       onMessage: { addListener() {} },
@@ -269,6 +270,50 @@ test('selects the first resume on a resume step with none pre-selected, then adv
   const result = await run();
   assert.equal(result.ok, true);
   assert.equal(result.status, 'submitted');
+});
+
+// When this job has a tailored resume, the review step shows an already-selected resume and a "Use
+// a different resume" button that reveals a file input; the bot must click it and upload the
+// tailored resume, overriding Indeed's stored one. (Regression: it used to pass through the
+// pre-selected resume and apply with the old one.)
+const TAILORED_FILE = { name: 'tailored-resume.pdf', type: 'application/pdf', dataUrl: 'data:application/pdf;base64,JVBERi0xLjc=' };
+const RESUME_ON_FILE = {
+  html:
+    '<fieldset><legend>Review your resume</legend><p>Avnish_Kumar_Resume.pdf</p>' +
+    '<button type="button" id="use-different">Use a different resume</button></fieldset>' +
+    '<button data-testid="continue-button" type="button">Continue</button>',
+};
+
+test('uploads the tailored resume over the one already on file via "Use a different resume"', async () => {
+  const { raw } = harness([RESUME_ON_FILE], { backendResume: { ok: true, tailored: true, file: TAILORED_FILE } });
+  // Record uploads instead of exercising jsdom's partial DataTransfer/FileList; the behaviour under
+  // test is "reveal the hidden input and upload the tailored file", not the file-attach mechanics.
+  const uploaded = [];
+  raw('setFileInput = (input, file) => { uploaded.push({ id: input.id, name: file.name }); return true; };');
+  raw('uploaded = [];');
+  // Clicking "Use a different resume" reveals the resume file input.
+  raw(`document.getElementById('use-different').addEventListener('click', () => {
+    const input = document.createElement('input');
+    input.type = 'file'; input.id = 'tailored-input';
+    input.setAttribute('aria-label', 'Upload resume'); document.querySelector('fieldset').appendChild(input);
+  });`);
+  const handled = await raw('handleResumeStep()');
+  assert.equal(handled, true);
+  // JSON-compare: arrays built inside the vm realm aren't reference-equal to this realm's.
+  assert.equal(raw('JSON.stringify(uploaded)'), JSON.stringify([{ id: 'tailored-input', name: 'tailored-resume.pdf' }]));
+});
+
+test('without a tailored resume, keeps Indeed\'s selected resume and never clicks "Use a different resume"', async () => {
+  // Default (non-tailored) backend resume: an already-selected resume on file must be left as-is.
+  const { raw } = harness([RESUME_ON_FILE], { backendResume: { ok: true, file: TAILORED_FILE } });
+  const clicks = [];
+  raw(`document.getElementById('use-different').addEventListener('click', () => clicks.push('different'));`);
+  raw('clicks = [];');
+  raw('setFileInput = () => { throw new Error("must not upload when not tailored and a resume is on file"); };');
+  const handled = await raw('handleResumeStep()');
+  // Nothing to select (no empty input, a resume is already on file) → returns false, step passes through.
+  assert.equal(handled, false);
+  assert.equal(raw('clicks.length'), 0);
 });
 
 // On a viewjob page (not smartapply), some jobs show an apply action the bot can't drive
