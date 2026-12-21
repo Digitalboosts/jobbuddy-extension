@@ -303,16 +303,42 @@ test('uploads the tailored resume over the one already on file via "Use a differ
   assert.equal(raw('JSON.stringify(uploaded)'), JSON.stringify([{ id: 'tailored-input', name: 'tailored-resume.pdf' }]));
 });
 
-test('without a tailored resume, keeps Indeed\'s selected resume and never clicks "Use a different resume"', async () => {
-  // Default (non-tailored) backend resume: an already-selected resume on file must be left as-is.
-  const { raw } = harness([RESUME_ON_FILE], { backendResume: { ok: true, file: TAILORED_FILE } });
+// Without a tailored resume, the default "Get Started" resume must still be forced over whatever
+// Indeed has stored — unless the exact same file is already on file (then don't re-upload it).
+const GET_STARTED_FILE = { name: 'Get_Started_Resume.pdf', type: 'application/pdf', dataUrl: 'data:application/pdf;base64,JVBERi0xLjc=' };
+
+test('without a tailored resume, forces the Get Started resume over Indeed\'s different stored one', async () => {
+  // RESUME_ON_FILE shows "Avnish_Kumar_Resume.pdf" — a different file from the Get Started resume.
+  const { raw } = harness([RESUME_ON_FILE], { backendResume: { ok: true, file: GET_STARTED_FILE } });
+  const uploaded = [];
+  raw('setFileInput = (input, file) => { uploaded.push({ id: input.id, name: file.name }); return true; };');
+  raw('uploaded = [];');
+  raw(`document.getElementById('use-different').addEventListener('click', () => {
+    const input = document.createElement('input');
+    input.type = 'file'; input.id = 'get-started-input';
+    input.setAttribute('aria-label', 'Upload resume'); document.querySelector('fieldset').appendChild(input);
+  });`);
+  const handled = await raw('handleResumeStep()');
+  assert.equal(handled, true);
+  assert.equal(raw('JSON.stringify(uploaded)'), JSON.stringify([{ id: 'get-started-input', name: 'Get_Started_Resume.pdf' }]));
+});
+
+test('without a tailored resume, keeps the Get Started resume Indeed already has on file (no re-upload)', async () => {
+  // The resume already shown on the step IS the Get Started resume (same filename) → leave it as-is.
+  const SAME_ON_FILE = {
+    html:
+      '<fieldset><legend>Review your resume</legend><p>Get_Started_Resume.pdf</p>' +
+      '<button type="button" id="use-different">Use a different resume</button></fieldset>' +
+      '<button data-testid="continue-button" type="button">Continue</button>',
+  };
+  const { raw } = harness([SAME_ON_FILE], { backendResume: { ok: true, file: GET_STARTED_FILE } });
   const clicks = [];
   raw(`document.getElementById('use-different').addEventListener('click', () => clicks.push('different'));`);
   raw('clicks = [];');
-  raw('setFileInput = () => { throw new Error("must not upload when not tailored and a resume is on file"); };');
+  raw('setFileInput = () => { throw new Error("must not re-upload a resume already on file"); };');
   const handled = await raw('handleResumeStep()');
-  // Nothing to select (no empty input, a resume is already on file) → returns false, step passes through.
-  assert.equal(handled, false);
+  // Already the right file → handled (kept) without clicking "Use a different resume" or uploading.
+  assert.equal(handled, true);
   assert.equal(raw('clicks.length'), 0);
 });
 
