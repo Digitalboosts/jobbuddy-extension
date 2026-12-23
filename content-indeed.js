@@ -16,6 +16,10 @@
 // Set by a STOP message so an in-flight collect() or apply() stops between steps.
 let stopRequested = false;
 
+// The labels of questions the most recent answerStepQuestions() pass could not fill, so the
+// hand-back to the user can name exactly what the bot got stuck on (instead of a generic message).
+let lastUnansweredLabels = [];
+
 // ---- small DOM helpers (mirror content.js; defined here because that file isn't loaded on Indeed) ----
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -634,39 +638,79 @@ function groupLabel(el) {
   return "";
 }
 
+// The current wizard step's heading/title — a last-resort label for a field whose own label can't
+// be read, so the question is still sent to the backend (with the screenshot, it reads the form)
+// instead of being silently dropped. Also named in the hand-back so the user knows which step stuck.
+function stepHeadingText() {
+  const el = document.querySelector('[data-testid$="-heading"], main h1, main legend, h1, legend, [role="heading"]');
+  return compact(el?.innerText || el?.textContent || "").slice(0, 100);
+}
+
+// Optional data-sharing / marketing checkboxes that must never be auto-ticked, however a layout
+// labels them (mirrors agreeToRequiredConsents' guard).
+const OPTIONAL_OPT_IN = /save my answers|share these answers|for pre-?filling|marketing|promotional|newsletter/i;
+
+// Collect matches across the document AND any open shadow roots on the page. Indeed renders some
+// smartapply steps as web components whose fields live in a shadow root that a plain
+// document.querySelectorAll can't see — which is why a step can look empty while it clearly has a
+// question the user can see. Closed shadow roots and cross-origin iframes stay unreachable.
+function deepQueryAll(selector, root = document) {
+  const out = [...root.querySelectorAll(selector)];
+  for (const el of root.querySelectorAll("*")) {
+    if (el.shadowRoot) out.push(...deepQueryAll(selector, el.shadowRoot));
+  }
+  return out;
+}
+
 // The step's UNANSWERED questions. Pre-filled fields are excluded, so the walker never overwrites
 // the member's contact/address/resume — only what still needs an answer is returned.
 function indeedStepQuestions() {
   const questions = [];
+  const heading = stepHeadingText();
 
   // Radio groups (by name, else shared testid, else fieldset).
   const groups = new Map();
-  for (const input of [...document.querySelectorAll('input[type="radio"]')].filter(isVisible)) {
+  for (const input of deepQueryAll('input[type="radio"]').filter(isVisible)) {
     const key = input.name || input.getAttribute("data-testid") || `fs:${[...document.querySelectorAll("fieldset")].indexOf(input.closest("fieldset"))}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(input);
   }
   for (const [key, inputs] of groups) {
     if (inputs.some((i) => i.checked)) continue; // already answered
-    const label = groupLabel(inputs[0]);
+    const label = groupLabel(inputs[0]) || heading;
     if (!label) continue;
     questions.push({ key: `radio:${key}`, label, type: "radio", options: inputs.map((i) => ({ value: i.value, label: optionLabel(i) })), inputs });
   }
 
   // Selects with nothing chosen yet.
-  for (const select of [...document.querySelectorAll("select")].filter(isVisible)) {
+  for (const select of deepQueryAll("select").filter(isVisible)) {
     const chosen = select.options[select.selectedIndex];
     if (chosen && chosen.value && !/^(select|choose|please)/i.test(chosen.text)) continue;
-    const label = fieldLabel(select);
+    const label = fieldLabel(select) || heading;
     if (!label) continue;
     questions.push({ key: `select:${label}`, label, type: "select",
       options: [...select.options].filter((o) => o.value).map((o) => ({ value: o.value, label: compact(o.text) })), inputs: [select] });
   }
 
+  // Checkbox questions: a visible, still-unchecked checkbox that isn't one of the optional
+  // data-sharing opt-ins. Required consents are ticked earlier by agreeToRequiredConsents (so
+  // they're already checked and skipped here); what's left is a real question — e.g. a work-
+  // authorization "I am authorized to work in the US" box — answered via the backend (ticked only
+  // on an affirmative answer), which otherwise silently stalls the step.
+  for (const box of deepQueryAll('input[type="checkbox"]').filter(isVisible)) {
+    if (box.checked || box.disabled) continue;
+    // Use the checkbox's OWN label only (no heading fallback): a real eligibility box carries its
+    // own text, while an optional opt-in's text often sits in a plain <div> we then can't read —
+    // and an unreadable checkbox is safer skipped than ticked from a generic heading.
+    const label = fieldLabel(box) || compact(box.closest("label, li, fieldset, [role=group]")?.innerText || "");
+    if (!label || OPTIONAL_OPT_IN.test(label)) continue;
+    questions.push({ key: `check:${label}`, label, type: "checkbox", options: [], inputs: [box] });
+  }
+
   // Empty text / number / tel inputs and textareas (skip Indeed's recaptcha token field).
-  for (const field of [...document.querySelectorAll('input[type="text"], input[type="number"], input[type="tel"], textarea')].filter(isVisible)) {
+  for (const field of deepQueryAll('input[type="text"], input[type="number"], input[type="tel"], textarea').filter(isVisible)) {
     if (field.getAttribute("data-testid") === "g-recaptcha-response" || compact(field.value)) continue;
-    const label = fieldLabel(field);
+    const label = fieldLabel(field) || heading;
     if (!label) continue;
     questions.push({ key: `text:${label}`, label, type: "text", options: [], inputs: [field] });
   }
@@ -694,6 +738,17 @@ function applyAnswerToQuestion(q, answer) {
     setNativeValue(q.inputs[0], option.value);
     return true;
   }
+  if (q.type === "checkbox") {
+    // A single checkbox question (e.g. "I'm authorized to work in the US"). Tick it only on an
+    // affirmative answer; a "no" leaves it unticked (so a required box stays empty and the step
+    // hands back rather than certifying something untrue).
+    const yes = typeof answer === "boolean"
+      ? answer
+      : /^\s*(yes|true|y|agree|accept|acknowledge|authorized|authorised|eligible|i\s+(agree|do|am|have|can|consent|certify|confirm|acknowledge))\b/i.test(compact(answer));
+    if (yes && !q.inputs[0].checked) q.inputs[0].click();
+    // "Applied" means we acted on the answer: ticked for yes, intentionally left alone for no.
+    return yes ? q.inputs[0].checked : true;
+  }
   setNativeValue(q.inputs[0], String(answer));
   return true;
 }
@@ -712,8 +767,12 @@ async function sendAnswerRequest(message) {
 }
 
 // Fill the step's unanswered questions: first from any pre-seeded answers, then by asking the
-// backend for the rest. Returns true only when every question was answered.
-async function answerStepQuestions(payload) {
+// backend for the rest. With { screenshot: true } the form image is sent along so the backend can
+// read a field the plain question text couldn't resolve — the same fallback the LinkedIn flow uses.
+// Returns true only when every question was answered. (indeedStepQuestions() returns only the
+// still-unanswered fields, so a second call naturally re-asks just what the first pass left.)
+async function answerStepQuestions(payload, { screenshot = false } = {}) {
+  lastUnansweredLabels = [];
   const questions = indeedStepQuestions();
   if (!questions.length) return true;
 
@@ -727,28 +786,39 @@ async function answerStepQuestions(payload) {
   if (!unresolved.length) return true;
 
   const apiQuestions = unresolved.map(questionTextForApi);
-  console.log("[JobCollector] Indeed asking backend to answer:", apiQuestions);
-  const response = await sendAnswerRequest({
+  const request = {
     type: "ANSWER_APPLICATION_QUESTIONS",
     questions: apiQuestions,
     preferences: payload?.profile?.preferences || {},
-    withScreenshot: false,
-  }).catch((e) => ({ ok: false, error: e.message }));
+    withScreenshot: screenshot,
+  };
+  console.log(
+    `[JobCollector] Indeed asking backend to answer${screenshot ? " (with screenshot)" : ""}:`,
+    apiQuestions
+  );
+  let response = await sendAnswerRequest(request).catch((e) => ({ ok: false, error: e.message }));
+  // One retry for a transient network/server failure before giving up on this pass.
+  if (!response?.ok) {
+    console.warn("[JobCollector] Indeed answer API attempt failed, retrying:", response?.error);
+    response = await sendAnswerRequest(request).catch((e) => ({ ok: false, error: e.message }));
+  }
   if (!response?.ok) {
     console.warn("[JobCollector] Indeed answer API failed:", response?.error);
+    lastUnansweredLabels = unresolved.map((q) => q.label).filter(Boolean);
     return false;
   }
 
-  let allAnswered = true;
+  const unanswered = [];
   unresolved.forEach((q, i) => {
     const value = (response.answers && (response.answers[q.label] ?? response.answers[apiQuestions[i]])) ?? response.list?.[i]?.answer;
     if (value === undefined || value === null || value === "" || !applyAnswerToQuestion(q, value)) {
       console.warn("[JobCollector] no usable backend answer for:", q.label);
-      allAnswered = false;
+      if (q.label) unanswered.push(q.label);
     }
   });
+  lastUnansweredLabels = unanswered;
   await sleep(300); // let React settle the applied values before Continue
-  return allAnswered;
+  return unanswered.length === 0;
 }
 
 // ---- Indeed apply: resume step (choose an existing resume, or upload the backend one) ----------
@@ -942,23 +1012,59 @@ async function runSmartApplyWizard(payload, allowSubmit) {
       return { ok: false, status: "manual", needsUser: true, reason: "This Indeed step has no Continue button the bot recognises. Please finish it on Indeed." };
     }
     // Choose/upload a resume if this is the resume step, tick any required consent (e.g. the
-    // self-identification step's "Agree"), then fill any unanswered questions.
+    // self-identification step's "Agree"), then fill any unanswered questions from the backend.
     await reportApplicationState(job, { status: "filling" });
     await handleResumeStep();
     agreeToRequiredConsents();
-    await answerStepQuestions(payload);
+    // First ask the backend from the question text alone; if any field is still unanswered, ask
+    // again WITH a screenshot so it can read the field from the form image (like LinkedIn).
+    if (!(await answerStepQuestions(payload))) {
+      await answerStepQuestions(payload, { screenshot: true });
+    }
     const before = stepSignature();
     next.scrollIntoView?.({ block: "center" });
     next.click();
     // Advanced if the signature changes, Submit appears, or the page confirms submission.
-    const advanced = await waitFor(() => submitButton() || applySubmitted() || stepSignature() !== before, 7000);
+    let advanced = await waitFor(() => submitButton() || applySubmitted() || stepSignature() !== before, 7000);
     if (!advanced) {
-      // Still on the same step after answering + Continue → the backend had no answer the field
-      // accepts (or it's a field the bot doesn't fill). Hand it back; nothing is guessed.
+      // Still on the same step after answering + Continue. Before handing it back, make one more
+      // screenshot-assisted pass over whatever's still unanswered, then Continue again — many steps
+      // stall only on a single field the form image lets the backend read.
+      await reportApplicationState(job, { status: "filling" });
+      await answerStepQuestions(payload, { screenshot: true });
+      const retryButton = continueButton();
+      if (retryButton) {
+        const beforeRetry = stepSignature();
+        retryButton.scrollIntoView?.({ block: "center" });
+        retryButton.click();
+        advanced = await waitFor(() => submitButton() || applySubmitted() || stepSignature() !== beforeRetry, 7000);
+      }
+    }
+    if (!advanced) {
+      // Still stuck after the screenshot retry → the backend had no answer the field accepts (or
+      // it's a field the bot can't fill). Hand it back to the user; nothing is guessed. The live
+      // preview keeps streaming this tab, so the user can see exactly what it stopped on. Name the
+      // specific question(s) that couldn't be filled so the user knows what to answer — and so a
+      // recurring one can be added to the answer-bank / preferences.
+      const stuck = lastUnansweredLabels.filter(Boolean);
+      let named;
+      if (stuck.length) {
+        named = ` Couldn't answer: ${stuck.slice(0, 3).map((q) => `“${q}”`).join("; ")}${stuck.length > 3 ? ` (+${stuck.length - 3} more)` : ""}.`;
+      } else {
+        // No readable fields found at all. Point at what's likely in the way, so the next report is
+        // specific (an embedded iframe and a cross-origin/custom widget can't be driven by the bot).
+        const embedded = [...document.querySelectorAll("iframe")].some(isVisible);
+        const widget = [...document.querySelectorAll('[role="combobox"], [aria-haspopup="listbox"], [contenteditable="true"]')].some(isVisible);
+        named = embedded
+          ? " Its question is inside an embedded form (iframe) the bot can't fill."
+          : widget
+            ? " It uses a dropdown/typeahead the bot couldn't fill."
+            : " The bot couldn't find the question field on this step.";
+      }
       await reportApplicationState(job, { status: "manual" });
       return {
         ok: false, status: "manual", needsUser: true,
-        reason: "This Indeed step needs an answer the answer-bank couldn't provide. Please answer it on Indeed and it'll continue.",
+        reason: `This Indeed step needs an answer we couldn't resolve, even from the form image.${named} Please answer it on Indeed and it'll continue.`,
       };
     }
   }
@@ -1094,9 +1200,46 @@ const ContentAdapter = {
   },
 };
 
+// --- "Connect account" profile read -----------------------------------------------------------
+// Reads the signed-in member's profile link from the Indeed profile page. Prefers an explicit,
+// shareable public-profile link (profile.indeed.com/p/<id>) when the page exposes one; otherwise
+// falls back to the profile page itself, which is a valid indeed.com URL for the connected account.
+function readIndeedProfileLink() {
+  const candidates = [
+    'a[href*="profile.indeed.com/p/"]',
+    'a[href*="/p/"][href*="indeed.com"]',
+    'link[rel="canonical"]',
+    'meta[property="og:url"]',
+  ];
+  for (const selector of candidates) {
+    const el = document.querySelector(selector);
+    const href = el && (el.href || el.getAttribute("href") || el.getAttribute("content"));
+    if (href && /indeed\.com\/p\//i.test(href)) return String(href).split(/[?#]/)[0];
+  }
+  // Fall back to the profile landing page for this signed-in account.
+  if (/(^|\.)profile\.indeed\.com$/i.test(location.hostname)) return `${location.origin}/`;
+  return null;
+}
+
+// Best-effort display name, so the connect flow can log which account was read (not required).
+function readIndeedProfileName() {
+  const el = document.querySelector('[data-testid*="name"], h1, header h1, h1[class*="name"]');
+  const text = el && el.textContent ? el.textContent.trim() : "";
+  return text && text.length <= 120 ? text : "";
+}
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message.type === "APPLICATION_PAGE_READY") {
     respond({ jobId: ContentAdapter.pageJobId(), readyState: document.readyState });
+    return;
+  }
+  if (message.type === "READ_PROFILE") {
+    try {
+      const profileUrl = readIndeedProfileLink();
+      respond({ ok: Boolean(profileUrl), profileUrl: profileUrl || null, name: readIndeedProfileName() });
+    } catch (e) {
+      respond({ ok: false, error: e.message });
+    }
     return;
   }
   if (message.type === "STOP") {

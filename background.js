@@ -50,8 +50,7 @@ const LinkedInAdapter = {
   },
 };
 
-// Indeed adapter. The content-side scraping and apply logic live in content-indeed.js. Indeed's
-// signed-in profile lookup differs from LinkedIn, so profileConnect is null until it is built.
+// Indeed adapter. The content-side scraping and apply logic live in content-indeed.js.
 const IndeedAdapter = {
   id: "indeed",
   label: "Indeed",
@@ -71,7 +70,22 @@ const IndeedAdapter = {
     if (search.location) u.searchParams.set("l", search.location);
     return u.toString();
   },
-  profileConnect: null,
+  // How "Connect account" reads the signed-in member's Indeed profile. Unlike LinkedIn, Indeed's
+  // profile URL is not carried in the tab URL (there is no per-member slug), so profileUrl() stays
+  // null and the profile link is read from the page DOM by the content script via readProfile().
+  profileConnect: {
+    // Opening this lands on the signed-in member's profile, or a sign-in wall when signed out.
+    startUrl: "https://profile.indeed.com/",
+    // No usable profile URL in the tab URL itself.
+    profileUrl: () => null,
+    // Whether the loaded page is the Indeed profile, so the DOM read may run.
+    onProfilePage: (url) => indeedOnProfilePage(url),
+    // Ask the Indeed content script for the best profile link it can read from the page.
+    readProfile: (tabId) =>
+      chrome.tabs.sendMessage(tabId, { type: "READ_PROFILE" }).catch(() => null),
+    // Indeed bounces signed-out users to secure.indeed.com / a login path.
+    signedOut: (url) => indeedSignedOut(url),
+  },
 };
 
 const PLATFORM_ADAPTERS = { linkedin: LinkedInAdapter, indeed: IndeedAdapter };
@@ -131,6 +145,107 @@ chrome.commands?.onCommand.addListener(async command => {
 let automationTabId = null;
 let applyTabId = null;
 let collectionStopped = false;
+
+// --- Live apply preview ---------------------------------------------------------------------
+// While the bot is actively driving an apply form, screenshot that tab over the debugger
+// protocol a couple of times a second and keep the latest frame in memory. The JobBuddy page
+// polls GET_APPLY_FRAME to show it as a live preview, so the user can watch without switching
+// to the apply tab. Chrome shows its own "debugging this tab" banner while this runs.
+const PREVIEW_INTERVAL_MS = 800;
+// Statuses worth capturing: active automation only. 'paused'/'manual' hand the form to the user,
+// so we detach then (no banner while they type) and keep showing the last frame.
+const PREVIEW_CAPTURE_STATUSES = ["opening", "filling", "needs_answers", "submitting"];
+let previewTabId = null;
+let previewTimer = null;
+let previewAttached = false;
+let latestFrame = null; // { dataUrl, at, tabId }
+
+async function capturePreviewFrame(tabId) {
+  if (previewTabId !== tabId) return;
+  try {
+    const result = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", {
+      format: "jpeg",
+      quality: 40,
+      captureBeyondViewport: false,
+    });
+    if (result?.data && previewTabId === tabId) {
+      latestFrame = { dataUrl: `data:image/jpeg;base64,${result.data}`, at: Date.now(), tabId };
+    }
+  } catch {
+    // Tab is navigating, closed, or not capturable right now — skip this frame.
+  }
+}
+
+async function startApplyPreview(tabId) {
+  if (!tabId || !chrome.debugger?.attach) return;
+  if (previewTabId === tabId && previewTimer) return; // already capturing this tab
+  await stopApplyPreview();
+  previewTabId = tabId;
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    previewAttached = true;
+    await chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {});
+  } catch {
+    // DevTools (or another client) already owns the debugger, or attach was refused — skip the
+    // preview rather than disturb the apply, which keeps working regardless.
+    previewAttached = false;
+    previewTabId = null;
+    return;
+  }
+  await capturePreviewFrame(tabId);
+  previewTimer = setInterval(() => void capturePreviewFrame(tabId), PREVIEW_INTERVAL_MS);
+}
+
+async function stopApplyPreview() {
+  if (previewTimer) {
+    clearInterval(previewTimer);
+    previewTimer = null;
+  }
+  const tabId = previewTabId;
+  previewTabId = null;
+  if (previewAttached && tabId != null) {
+    previewAttached = false;
+    try {
+      await chrome.debugger.detach({ tabId });
+    } catch {
+      // Already detached (tab closed or DevTools took over) — nothing to do.
+    }
+  }
+}
+
+// Keep the preview in step with the application status: capture during active automation, stop
+// (detach) the moment it is handed back to the user or the run ends.
+async function syncApplyPreview(status) {
+  // A new application is starting — drop the previous job's last frame.
+  if (status === "opening") latestFrame = null;
+  if (PREVIEW_CAPTURE_STATUSES.includes(status)) {
+    const tabId =
+      applyTabId || (await chrome.storage.local.get("applicationTabId")).applicationTabId;
+    if (tabId) await startApplyPreview(tabId);
+  } else {
+    await stopApplyPreview();
+  }
+}
+
+// Clean up if the captured tab is closed or the debugger is detached from under us. Guarded so
+// the module still loads where these APIs are absent (e.g. the test harness's chrome stub).
+if (chrome.debugger?.onDetach?.addListener) {
+  chrome.debugger.onDetach.addListener((source) => {
+    if (source.tabId === previewTabId) {
+      if (previewTimer) {
+        clearInterval(previewTimer);
+        previewTimer = null;
+      }
+      previewAttached = false;
+      previewTabId = null;
+    }
+  });
+}
+if (chrome.tabs?.onRemoved?.addListener) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    if (tabId === previewTabId) void stopApplyPreview();
+  });
+}
 
 // Chrome's tabs.onUpdated "complete" status is unreliable on heavy SPAs like LinkedIn (it can
 // stay "loading" indefinitely due to long-lived connections). Instead, content.js explicitly
@@ -214,6 +329,7 @@ async function setApplicationState(state) {
     }
   }
   await syncTrackedApplication(next);
+  await syncApplyPreview(next.status).catch(() => {});
   return next;
 }
 
@@ -322,6 +438,7 @@ async function clearCollectedJobsState() {
 
 async function stopAutomation() {
   collectionStopped = true;
+  await stopApplyPreview();
   await chrome.storage.local.set({ applicationCancelled: true });
   const { applicationQueue, applicationTabId } = await chrome.storage.local.get(["applicationQueue", "applicationTabId"]);
   if (applicationQueue) await chrome.storage.local.set({ applicationQueue: { ...applicationQueue, active: false } });
@@ -433,12 +550,14 @@ async function openApplicationTab(job) {
   if (applyTabId) {
     try {
       await chrome.tabs.update(applyTabId, { url, active: true });
+      void startApplyPreview(applyTabId);
       return applyTabId;
     } catch {
       applyTabId = null;
     }
   }
   applyTabId = (await chrome.tabs.create({ url, active: true })).id;
+  void startApplyPreview(applyTabId);
   return applyTabId;
 }
 
@@ -465,6 +584,28 @@ function linkedInSignedOut(url) {
   }
 }
 
+// Whether the tab is on Indeed's signed-in profile page (where READ_PROFILE can read the link).
+function indeedOnProfilePage(url) {
+  try {
+    return /(^|\.)profile\.indeed\.com$/i.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+// Indeed sends signed-out users to secure.indeed.com or a login/auth path.
+function indeedSignedOut(url) {
+  try {
+    const parsed = new URL(url);
+    return (
+      /(^|\.)secure\.indeed\.com$/i.test(parsed.hostname) ||
+      /^\/(account\/login|login|auth)/i.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 // Opens the platform's profile page (where the member's own profile loads) in a tab next to
 // the JobBuddy page, reads its URL, then closes it and returns to JobBuddy. When the platform
 // asks to sign in, that tab stays open so the user can sign in there. Platform specifics come
@@ -473,7 +614,13 @@ async function connectProfile(adapter, returnTab, timeout = 30000) {
   if (!adapter?.profileConnect) {
     return { ok: false, error: `Connecting ${adapter?.label || "this platform"} is not supported yet.` };
   }
-  const { startUrl, profileUrl: readProfileUrl, signedOut } = adapter.profileConnect;
+  const {
+    startUrl,
+    profileUrl: readProfileUrl,
+    signedOut,
+    onProfilePage,
+    readProfile,
+  } = adapter.profileConnect;
   const tab = await chrome.tabs.create({
     url: startUrl,
     active: true,
@@ -493,6 +640,15 @@ async function connectProfile(adapter, returnTab, timeout = 30000) {
         // Let the profile show briefly so the user sees which account was connected.
         await new Promise(resolve => setTimeout(resolve, 1200));
         return { ok: true, platform: adapter.id, signedIn: true, profileUrl };
+      }
+      // Platforms whose profile link lives in the page DOM (Indeed): once on the profile page,
+      // ask the content script to read it. Retries each loop until the page/script is ready.
+      if (readProfile && onProfilePage?.(url)) {
+        const read = await readProfile(tab.id);
+        if (read?.ok && read.profileUrl) {
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          return { ok: true, platform: adapter.id, signedIn: true, profileUrl: read.profileUrl };
+        }
       }
       if (signedOut(url)) {
         keepOpen = true;
@@ -764,6 +920,17 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
     }
     if (message.type === "GET_STATE") {
       sendResponse(await chrome.storage.local.get(["config", "jobs", "runState", "applicationState"]));
+      return;
+    }
+    if (message.type === "GET_APPLY_FRAME") {
+      // Only hand back a recent frame so the page never shows a stale screenshot.
+      const fresh = latestFrame && Date.now() - latestFrame.at < 15000 ? latestFrame : null;
+      sendResponse({
+        ok: true,
+        frame: fresh ? fresh.dataUrl : null,
+        at: fresh ? fresh.at : null,
+        capturing: Boolean(previewTimer),
+      });
       return;
     }
     if (message.type === "GET_LINKEDIN_PROFILE") {

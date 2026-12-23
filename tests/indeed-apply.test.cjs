@@ -31,6 +31,8 @@ function harness(steps, { allowSubmit = false, href = 'https://smartapply.indeed
     if (cont && steps[index].advances !== false) {
       cont.addEventListener('click', () => {
         if (steps[index].requiresRadio && !document.querySelector('input[type=radio]:checked')) return;
+        // A checkbox-gated step (e.g. a work-authorization box) only advances once it's ticked.
+        if (steps[index].requiresCheckbox && !document.querySelector('input[type=checkbox]:checked')) return;
         advance();
       });
     }
@@ -149,6 +151,61 @@ test('stops for the user on a screening question it will not guess', async () =>
   assert.equal(result.ok, false);
   assert.equal(result.status, 'manual');
   assert.match(result.reason, /needs an answer|screening question/i);
+});
+
+test('names the exact question in the hand-back when the backend cannot answer it', async () => {
+  // A properly labelled screening question whose backend answer comes back empty: the walker must
+  // name the question it got stuck on, so the user (and the answer-bank) know what to fix.
+  const { run } = harness([CONTACT, ANSWERABLE_Q, REVIEW], {
+    allowSubmit: true,
+    answer: { ok: true, answers: {}, list: [] }, // backend returned nothing usable
+  });
+  const result = await run();
+  assert.equal(result.status, 'manual');
+  assert.match(result.reason, /Couldn't answer:/);
+  assert.match(result.reason, /Are you authorized to work in India\?/);
+});
+
+// A checkbox screening question (work authorization) — currently the most common step that used to
+// stall with "a question the bot couldn't read", because checkboxes weren't collected as questions.
+const WORK_AUTH_CHECK = { requiresCheckbox: true, html:
+  '<h1>Eligibility questions from the employer</h1>' +
+  '<label><input type="checkbox"/> I am authorized to work in the United States</label>' +
+  '<button type="button">Continue</button>' };
+
+test('ticks a work-authorization checkbox question from the backend answer and advances', async () => {
+  const { states, run } = harness([CONTACT, WORK_AUTH_CHECK, REVIEW, SUCCESS], {
+    allowSubmit: true,
+    answer: { ok: true, answers: {}, list: [{ answer: 'Yes' }] },
+  });
+  const result = await run();
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'submitted');
+  assert.ok(states.includes('filling'));
+});
+
+test('finds a screening question rendered inside an open shadow root', () => {
+  const { raw } = harness([{ html: '<h1>Questions from the employer</h1><div id="host"></div><button type="button">Continue</button>' }], {});
+  raw(`(() => {
+    const root = document.getElementById('host').attachShadow({ mode: 'open' });
+    root.innerHTML = '<fieldset><legend>Do you have an active security clearance?</legend>' +
+      '<input type="radio" name="sc" value="yes" id="sc-y"/><label for="sc-y">Yes</label>' +
+      '<input type="radio" name="sc" value="no" id="sc-n"/><label for="sc-n">No</label></fieldset>';
+  })()`);
+  const found = raw('indeedStepQuestions().map((q) => q.label)');
+  assert.ok(
+    found.some((l) => /security clearance/i.test(l)),
+    'a question inside an open shadow root must be collected'
+  );
+});
+
+test('never collects an optional data-sharing checkbox as a question', () => {
+  const SHARE = { html:
+    '<h1>Review your application</h1>' +
+    '<div><strong>Share these answers with Indeed</strong><p>I consent to sharing…</p><input type="checkbox"/></div>' +
+    '<button type="button">Continue</button>' };
+  const { raw } = harness([SHARE], {});
+  assert.equal(raw('indeedStepQuestions().length'), 0);
 });
 
 test('pageJobId reads the job key from a smartapply URL, even when url-encoded', () => {
